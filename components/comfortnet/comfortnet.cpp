@@ -1,5 +1,8 @@
 #include "comfortnet.h"
+#include <array>
+#include <cctype>
 #include <cstddef>
+#include <cstdlib>
 #include <utility>
 #ifndef ARDUINO
 #include "esp_timer.h"
@@ -39,12 +42,26 @@ static const uint8_t PAYLOAD_LENGTH_POS = 9; /* 0-MAX_PAYLOAD_SIZE */
 
 static const uint8_t CMD_HEADER_SIZE = 2;
 static const uint8_t USER_MENU_REQUEST_SIZE = 6;
-static const uint8_t USER_MENU_SCAN_FILE_COUNT = 3;
-static const uint8_t USER_MENU_SCAN_MAIN_COUNT = 7;
-static const uint16_t USER_MENU_SCAN_SUB_COUNT = 256;
-static const uint16_t USER_MENU_SCAN_TOTAL =
-    USER_MENU_SCAN_FILE_COUNT * USER_MENU_SCAN_MAIN_COUNT * USER_MENU_SCAN_SUB_COUNT;
-static const uint32_t USER_MENU_SCAN_INTERVAL = 1500;
+static const uint16_t GOODMAN_MANUFACTURER_ID = 0x0014;
+static const uint32_t GOODMAN_MENU_POLL_INTERVAL = 5000;
+
+struct UserMenuSelector {
+  uint8_t menu_file;
+  uint8_t main_menu;
+  uint8_t sub_menu;
+};
+
+static const std::array<UserMenuSelector, 9> GOODMAN_MENU_POLL_SELECTORS{{
+    {0x01, 0x00, 0x00},  // Root menu
+    {0x01, 0x01, 0x0B},  // Model number (raw fallback)
+    {0x01, 0x01, 0x0C},  // Serial number (raw fallback)
+    {0x01, 0x01, 0x0D},  // Software version (raw fallback)
+    {0x01, 0x02, 0x00},  // Fault history and CLR options
+    {0x01, 0x04, 0x00},  // Heating setup overview
+    {0x01, 0x02, 0x0F},  // Operating mode
+    {0x01, 0x02, 0x10},  // CFM
+    {0x01, 0x06, 0x00},  // Non-communicating cooling setup overview
+}};
 
 // Data indices (Relative to data, not packet)
 static const uint8_t ACK_POS = 0;
@@ -83,7 +100,15 @@ static std::string format_user_menu_display_(const uint8_t *data, uint8_t data_l
   std::string display;
   for (uint8_t i = 0; i < data_len; i++) {
     const uint8_t value = data[i];
-    if (value == 0xB6 || value == 0xB7) {
+    if (value == 0xC2 && i + 1 < data_len) {
+      char marker[8];
+      snprintf(marker, sizeof(marker), "<C2:%02X>", data[++i]);
+      display.append(marker);
+    } else if (value == 0xE0) {
+      display.append(" | ");
+    } else if (value == 0xE8) {
+      display.append(" [selected] ");
+    } else if (value == 0xB6 || value == 0xB7 || value == 0xC3) {
       while (!display.empty() && display.back() == ' ') {
         display.pop_back();
       }
@@ -104,9 +129,123 @@ static std::string format_user_menu_display_(const uint8_t *data, uint8_t data_l
   return display;
 }
 
+static std::string trim_copy_(std::string value) {
+  const auto first = std::find_if_not(value.begin(), value.end(), [](unsigned char ch) { return std::isspace(ch); });
+  const auto last = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char ch) { return std::isspace(ch); }).base();
+  if (first >= last) {
+    return {};
+  }
+  return std::string(first, last);
+}
+
+static std::map<std::string, std::string> decode_selected_menu_values_(const uint8_t *data, uint8_t data_len) {
+  std::map<std::string, std::string> selected_values;
+  std::string label;
+  std::string segment;
+  bool selected_segment = false;
+
+  auto finish_segment = [&]() {
+    const std::string value = trim_copy_(segment);
+    if (!value.empty()) {
+      if (label.empty()) {
+        label = value;
+      } else if (selected_segment) {
+        selected_values[label] = value;
+      }
+    }
+    segment.clear();
+    selected_segment = false;
+  };
+  auto finish_entry = [&]() {
+    finish_segment();
+    label.clear();
+  };
+
+  for (uint8_t i = 0; i < data_len; i++) {
+    const uint8_t value = data[i];
+    if (value == 0xC2 && i + 1 < data_len) {
+      finish_entry();
+      i++;
+    } else if (value == 0xC3 || value == 0xA7) {
+      finish_entry();
+    } else if (value == 0xE0) {
+      finish_segment();
+    } else if (value == 0xE8) {
+      finish_segment();
+      selected_segment = true;
+    } else if (value >= 0x20 && value <= 0x7E) {
+      segment.push_back(static_cast<char>(value));
+    }
+  }
+  finish_entry();
+  return selected_values;
+}
+
+static bool parse_menu_number_(const std::string &text, float *value) {
+  const std::string normalized = trim_copy_(text);
+  if (normalized.empty()) {
+    return false;
+  }
+  char *end = nullptr;
+  const float parsed = std::strtof(normalized.c_str(), &end);
+  if (end == normalized.c_str()) {
+    return false;
+  }
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+    end++;
+  }
+  if (*end == '%') {
+    end++;
+  }
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+    end++;
+  }
+  if (*end != '\0') {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
+static std::string menu_value_after_label_(const std::string &display, const std::string &label) {
+  const size_t label_pos = display.find(label);
+  if (label_pos == std::string::npos) {
+    return {};
+  }
+  size_t value_pos = label_pos + label.size();
+  while (value_pos < display.size() && std::isspace(static_cast<unsigned char>(display[value_pos]))) {
+    value_pos++;
+  }
+  if (value_pos < display.size() && display[value_pos] == '|') {
+    value_pos++;
+    while (value_pos < display.size() && std::isspace(static_cast<unsigned char>(display[value_pos]))) {
+      value_pos++;
+    }
+  }
+  const size_t line_end = display.find('\n', value_pos);
+  return trim_copy_(display.substr(value_pos, line_end == std::string::npos ? std::string::npos : line_end - value_pos));
+}
+
 void Comfortnet::queue_message(PendingMessage message) {
   pending_messages_.push(std::move(message));
   publish_pending_message_count_();
+}
+
+void Comfortnet::set_manufacturer_id(uint16_t manufacturer_id) {
+  if (this->manufacturer_id_ == manufacturer_id) {
+    return;
+  }
+  this->manufacturer_id_ = manufacturer_id;
+  this->goodman_menu_poll_enabled_ = manufacturer_id == GOODMAN_MANUFACTURER_ID;
+  this->goodman_menu_poll_index_ = 0;
+  this->goodman_menu_poll_next_time_ = 0;
+  this->goodman_menu_poll_request_pending_ = false;
+  if (!this->goodman_menu_poll_enabled_) {
+    ESP_LOGI(TAG, "Manufacturer ID 0x%04X: Goodman menu polling disabled", manufacturer_id);
+    return;
+  }
+  ESP_LOGI(TAG, "Goodman manufacturer ID 0x%04X detected; enabling targeted read-only menu polling",
+           manufacturer_id);
 }
 
 void Comfortnet::publish_pending_message_count_() {
@@ -116,10 +255,110 @@ void Comfortnet::publish_pending_message_count_() {
 }
 
 void Comfortnet::publish_user_menu_response_() {
-  if (!this->user_menu_scan_active_) {
+  if (!this->goodman_menu_poll_request_pending_) {
     call_listener_(DATA_KEY_USER_MENU_RESPONSE,
                    ComfortnetData(this->device_type_, ComfortnetData::DataType::STRING,
                                   this->last_user_menu_response_));
+  }
+}
+
+void Comfortnet::publish_goodman_menu_values_(uint8_t menu_file, uint8_t main_menu, uint8_t sub_menu,
+                                               const uint8_t *data, uint8_t data_len) {
+  if (this->manufacturer_id_ != GOODMAN_MANUFACTURER_ID || menu_file != 0x01) {
+    return;
+  }
+
+  const std::string display = format_user_menu_display_(data, data_len);
+  auto publish_text = [this](const char *key, const std::string &value) {
+    if (!value.empty()) {
+      call_listener_(key, ComfortnetData(this->device_type_, ComfortnetData::DataType::STRING, value));
+    }
+  };
+  auto publish_number = [this](const char *key, const std::string &value) {
+    float parsed = 0.0f;
+    if (parse_menu_number_(value, &parsed)) {
+      call_listener_(key, ComfortnetData(this->device_type_, ComfortnetData::DataType::FLOAT, parsed));
+    }
+  };
+
+  if (main_menu == 0x00 && sub_menu == 0x00) {
+    publish_text("GOODMAN_MENU_ROOT", display);
+    return;
+  }
+  if (main_menu == 0x01 && sub_menu >= 0x0B && sub_menu <= 0x0D) {
+    const char *key = sub_menu == 0x0B ? "GOODMAN_MENU_MODEL_NUMBER_RAW"
+                       : sub_menu == 0x0C ? "GOODMAN_MENU_SERIAL_NUMBER_RAW"
+                                          : "GOODMAN_MENU_SOFTWARE_VERSION_RAW";
+    const char *label = sub_menu == 0x0B ? "MOD NUM" : sub_menu == 0x0C ? "SER NUM" : "SOFTWARE";
+    const std::string value = menu_value_after_label_(display, label);
+    if (value == "0456789012345") {
+      ESP_LOGW(TAG, "%s menu page returned the observed placeholder value; not publishing it", label);
+    } else {
+      publish_text(key, value);
+    }
+    return;
+  }
+  if (main_menu == 0x02 && sub_menu == 0x00) {
+    publish_text("GOODMAN_FAULT_HISTORY", display);
+    for (uint8_t slot = 1; slot <= 6; slot++) {
+      const std::string label = "FAULT " + std::to_string(slot) + " ";
+      const size_t label_pos = display.find(label);
+      if (label_pos == std::string::npos) {
+        continue;
+      }
+      const size_t line_end = display.find('\n', label_pos);
+      const size_t value_pos = label_pos + label.size();
+      publish_text(("GOODMAN_FAULT_SLOT_" + std::to_string(slot)).c_str(),
+                   trim_copy_(display.substr(value_pos, line_end == std::string::npos ? std::string::npos
+                                                                                       : line_end - value_pos)));
+    }
+    const size_t clear_pos = display.find("CLR");
+    if (clear_pos != std::string::npos) {
+      const size_t line_end = display.find('\n', clear_pos);
+      publish_text("GOODMAN_CLEAR_FAULT_OPTIONS",
+                   trim_copy_(display.substr(clear_pos, line_end == std::string::npos ? std::string::npos
+                                                                                     : line_end - clear_pos)));
+    }
+    return;
+  }
+  if (main_menu == 0x04 && sub_menu == 0x00) {
+    const auto selected = decode_selected_menu_values_(data, data_len);
+    const auto publish_selected_number = [&](const char *label, const char *key) {
+      const auto it = selected.find(label);
+      if (it != selected.end()) {
+        publish_number(key, it->second);
+      }
+    };
+    publish_selected_number("HT TRM", "GOODMAN_HEAT_TRIM_PERCENT");
+    publish_selected_number("HT ON", "GOODMAN_HEAT_ON_DELAY");
+    publish_selected_number("HT OFF", "GOODMAN_HEAT_OFF_DELAY");
+    publish_selected_number("HT ADJ", "GOODMAN_HEAT_ADJUSTMENT");
+    return;
+  }
+  if (main_menu == 0x02 && sub_menu == 0x0F) {
+    publish_text("GOODMAN_MODE_RAW", menu_value_after_label_(display, "MODE"));
+    return;
+  }
+  if (main_menu == 0x02 && sub_menu == 0x10) {
+    publish_text("GOODMAN_CFM_RAW", menu_value_after_label_(display, "CFM"));
+    return;
+  }
+  if (main_menu == 0x06 && sub_menu == 0x00) {
+    const auto selected = decode_selected_menu_values_(data, data_len);
+    const auto publish_selected_number = [&](const char *label, const char *key) {
+      const auto it = selected.find(label);
+      if (it != selected.end()) {
+        publish_number(key, it->second);
+      }
+    };
+    publish_selected_number("CL KBTU", "GOODMAN_COOLING_CAPACITY_KBTU");
+    publish_selected_number("CL TRM", "GOODMAN_COOLING_TRIM_PERCENT");
+    publish_selected_number("CL ON", "GOODMAN_COOLING_ON_DELAY");
+    publish_selected_number("CL OFF", "GOODMAN_COOLING_OFF_DELAY");
+    const auto profile = selected.find("CL PRFL");
+    if (profile != selected.end()) {
+      publish_text("GOODMAN_COOLING_PROFILE", profile->second);
+    }
   }
 }
 
@@ -137,11 +376,6 @@ bool Comfortnet::get_user_menu(uint8_t menu_file, uint8_t main_menu, uint8_t sub
     ESP_LOGW(TAG, "GET_USER_MENU request already pending; wait for its response before issuing another");
     return false;
   }
-  if (this->user_menu_scan_active_) {
-    this->user_menu_scan_active_ = false;
-    ESP_LOGI(TAG, "Pausing automatic GET_USER_MENU scan for a manual web request");
-  }
-
   std::vector<uint8_t> request{menu_file, main_menu, sub_menu, static_cast<uint8_t>(fetch_offset & 0xFF),
                                static_cast<uint8_t>((fetch_offset >> 8) & 0xFF), max_return_bytes};
   queue_message(PendingMessageToType(NodeType::GAS_FURNACE, MessageType::GET_USER_MENU, std::move(request)));
@@ -153,59 +387,22 @@ bool Comfortnet::get_user_menu(uint8_t menu_file, uint8_t main_menu, uint8_t sub
   return true;
 }
 
-void Comfortnet::start_user_menu_scan() {
-  if (this->node_id_ == static_cast<NodeAddress>(0)) {
-    ESP_LOGW(TAG, "Cannot start user-menu scan while not joined to the ClimateTalk network");
+void Comfortnet::queue_next_goodman_menu_poll_(uint32_t now) {
+  if (!this->goodman_menu_poll_enabled_ || this->manufacturer_id_ != GOODMAN_MANUFACTURER_ID ||
+      this->user_menu_request_pending_ || this->node_id_ == static_cast<NodeAddress>(0) ||
+      !this->pending_messages_.empty() || (this->polling_due_ && !this->polling_queue_.empty()) ||
+      static_cast<int32_t>(now - this->goodman_menu_poll_next_time_) < 0) {
     return;
   }
-  if (this->user_menu_scan_index_ >= USER_MENU_SCAN_TOTAL) {
-    ESP_LOGI(TAG, "GET_USER_MENU scan already completed (%u selectors)",
-             static_cast<unsigned int>(USER_MENU_SCAN_TOTAL));
-    return;
-  }
-  if (!this->user_menu_scan_started_) {
-    this->user_menu_scan_started_ = true;
-    this->user_menu_scan_index_ = 0;
-  }
-  this->user_menu_scan_active_ = true;
-  this->user_menu_scan_next_time_ = 0;
-  ESP_LOGI(TAG,
-           "Starting GET_USER_MENU scan at selector %u/%u (files=0..2 mains=0..6 subs=0..255, one request every "
-           "%u ms; may take hours; use web stop button to pause)",
-           static_cast<unsigned int>(this->user_menu_scan_index_ + 1),
-           static_cast<unsigned int>(USER_MENU_SCAN_TOTAL), static_cast<unsigned int>(USER_MENU_SCAN_INTERVAL));
-}
-
-void Comfortnet::stop_user_menu_scan() {
-  if (this->user_menu_scan_active_) {
-    this->user_menu_scan_active_ = false;
-    ESP_LOGI(TAG, "Paused GET_USER_MENU scan at selector %u/%u", static_cast<unsigned int>(this->user_menu_scan_index_ + 1),
-             static_cast<unsigned int>(USER_MENU_SCAN_TOTAL));
-    publish_user_menu_response_();
-  }
-}
-
-void Comfortnet::queue_next_user_menu_scan_(uint32_t now) {
-  if (!this->user_menu_scan_active_ || this->user_menu_request_pending_ ||
-      this->node_id_ == static_cast<NodeAddress>(0) || !this->pending_messages_.empty() ||
-      static_cast<int32_t>(now - this->user_menu_scan_next_time_) < 0) {
-    return;
-  }
-  if (this->user_menu_scan_index_ >= USER_MENU_SCAN_TOTAL) {
-    this->user_menu_scan_active_ = false;
-    ESP_LOGI(TAG, "GET_USER_MENU scan complete (%u selectors)", static_cast<unsigned int>(USER_MENU_SCAN_TOTAL));
-    return;
-  }
-
-  const uint16_t index = this->user_menu_scan_index_;
-  const uint8_t menu_file = static_cast<uint8_t>(index / (USER_MENU_SCAN_MAIN_COUNT * USER_MENU_SCAN_SUB_COUNT));
-  const uint8_t main_menu = static_cast<uint8_t>((index / USER_MENU_SCAN_SUB_COUNT) % USER_MENU_SCAN_MAIN_COUNT);
-  const uint8_t sub_menu = static_cast<uint8_t>(index % USER_MENU_SCAN_SUB_COUNT);
-  const std::vector<uint8_t> request{menu_file, main_menu, sub_menu, 0x00, 0x00, 0x20};
+  const auto &selector = GOODMAN_MENU_POLL_SELECTORS[this->goodman_menu_poll_index_];
+  const std::vector<uint8_t> request{selector.menu_file, selector.main_menu, selector.sub_menu, 0x00, 0x00, 0xEA};
   queue_message(PendingMessageToType(NodeType::GAS_FURNACE, MessageType::GET_USER_MENU, request));
   this->user_menu_request_pending_ = true;
-  ESP_LOGI(TAG, "GET_USER_MENU scan request %u/%u file=0x%02X main=0x%02X sub=0x%02X", index + 1,
-           static_cast<unsigned int>(USER_MENU_SCAN_TOTAL), menu_file, main_menu, sub_menu);
+  this->goodman_menu_poll_request_pending_ = true;
+  ESP_LOGD(TAG, "Queued Goodman menu poll %u/%u file=0x%02X main=0x%02X sub=0x%02X",
+           static_cast<unsigned int>(this->goodman_menu_poll_index_ + 1),
+           static_cast<unsigned int>(GOODMAN_MENU_POLL_SELECTORS.size()), selector.menu_file, selector.main_menu,
+           selector.sub_menu);
 }
 
 bool Comfortnet::get_next_user_menu_page(uint8_t max_return_bytes) {
@@ -665,6 +862,10 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
       this->last_user_menu_offset_ = fetch_offset;
       this->last_user_menu_data_len_ = menu_data_len;
       this->last_user_menu_response_valid_ = true;
+      if (fetch_offset == 0) {
+        this->publish_goodman_menu_values_(payload[0], payload[1], payload[2], payload + USER_MENU_REQUEST_SIZE,
+                                           menu_data_len);
+      }
       if (menu_data_len > 0) {
         const std::string menu_data_hex = format_hex_pretty_(payload + USER_MENU_REQUEST_SIZE, menu_data_len);
         this->last_user_menu_response_ =
@@ -887,24 +1088,14 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
                          "Matched GET_USER_MENU response to request menu_file=0x%02X main=0x%02X sub=0x%02X "
                          "offset=0x%04X max_return=%u",
                          request[0], request[1], request[2], fetch_offset, request[5]);
-                const uint8_t expected_file = static_cast<uint8_t>(
-                    this->user_menu_scan_index_ / (USER_MENU_SCAN_MAIN_COUNT * USER_MENU_SCAN_SUB_COUNT));
-                const uint8_t expected_main = static_cast<uint8_t>(
-                    (this->user_menu_scan_index_ / USER_MENU_SCAN_SUB_COUNT) % USER_MENU_SCAN_MAIN_COUNT);
-                const uint8_t expected_sub = static_cast<uint8_t>(this->user_menu_scan_index_ % USER_MENU_SCAN_SUB_COUNT);
-                if (this->user_menu_scan_active_ && request[0] == expected_file && request[1] == expected_main &&
-                    request[2] == expected_sub) {
-                  this->user_menu_scan_index_++;
-                  this->user_menu_scan_next_time_ = now + USER_MENU_SCAN_INTERVAL;
-                  if (this->user_menu_scan_index_ >= USER_MENU_SCAN_TOTAL) {
-                    this->user_menu_scan_active_ = false;
-                    ESP_LOGI(TAG, "Automatic GET_USER_MENU scan completed (%u selector combinations)",
-                             static_cast<unsigned int>(USER_MENU_SCAN_TOTAL));
-                    publish_user_menu_response_();
-                  } else if ((this->user_menu_scan_index_ % 128) == 0) {
-                    ESP_LOGI(TAG, "Automatic GET_USER_MENU scan progress: %u/%u", this->user_menu_scan_index_,
-                             static_cast<unsigned int>(USER_MENU_SCAN_TOTAL));
-                    publish_user_menu_response_();
+                if (this->goodman_menu_poll_request_pending_) {
+                  const auto &expected = GOODMAN_MENU_POLL_SELECTORS[this->goodman_menu_poll_index_];
+                  if (request[0] == expected.menu_file && request[1] == expected.main_menu &&
+                      request[2] == expected.sub_menu) {
+                    this->goodman_menu_poll_request_pending_ = false;
+                    this->goodman_menu_poll_index_ = static_cast<uint8_t>(
+                        (this->goodman_menu_poll_index_ + 1) % GOODMAN_MENU_POLL_SELECTORS.size());
+                    this->goodman_menu_poll_next_time_ = now + GOODMAN_MENU_POLL_INTERVAL;
                   }
                 }
               }
@@ -1037,7 +1228,6 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
         ESP_LOGI(TAG, "Joined network as address: 0x%02X", static_cast<unsigned int>(this->node_id_));
         call_listener_(DATA_KEY_NETWORK_STATUS,
                        (struct ComfortnetData) {this->device_type_, ComfortnetData::DataType::BOOLEAN, true});
-        this->start_user_menu_scan();
       } else if (start_id != this->node_id_) {
         ESP_LOGI(TAG, "Network address reassigned: 0x%02X (Old: 0x%02X)", static_cast<unsigned int>(this->node_id_),
                  static_cast<unsigned int>(start_id));
@@ -1160,7 +1350,7 @@ void Comfortnet::loop() {
     ESP_LOGW(TAG, "Direct-poll fallback command response timed out; command remains queued");
   }
 
-  this->queue_next_user_menu_scan_(now);
+  this->queue_next_goodman_menu_poll_(now);
 
   if (message_queued_ != QueuedMessageType::NONE) {
     uint32_t delay = message_queued_ == QueuedMessageType::ARBITRATION ? this->slot_delay_ : MINIMUM_SLOT_DELAY;
@@ -1222,7 +1412,7 @@ void Comfortnet::disconnect_() {
   direct_poll_command_waiting_tx_ = false;
   direct_poll_command_waiting_response_ = false;
   user_menu_request_pending_ = false;
-  user_menu_scan_active_ = false;
+  goodman_menu_poll_request_pending_ = false;
   direct_poll_command_tx_time_ = 0;
   awaiting_discovery_ = false;
   has_won_token_broadcast_ = false;

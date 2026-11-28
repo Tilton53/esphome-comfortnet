@@ -30,9 +30,18 @@ comfortnet:
       then:
         - lambda: |-
             client->device_poll_to_end(data.node_type, data.packet_type_request);
-            char idbuf[7];
-            snprintf(idbuf, 7, "0x%04X", (data.payload[1] << 8) | data.payload[0]);
-            id(furnace_manufacturer_id).publish_state(idbuf);
+            if (data.payload_len < 2) {
+              return;
+            }
+            const uint16_t manufacturer_id = static_cast<uint16_t>((data.payload[1] << 8) | data.payload[0]);
+            id(comfortnet_id).set_manufacturer_id(manufacturer_id);
+            if (manufacturer_id == 0x0014) {
+              id(furnace_manufacturer_id).publish_state("Goodman (0x0014)");
+            } else {
+              char idbuf[7];
+              snprintf(idbuf, sizeof(idbuf), "0x%04X", manufacturer_id);
+              id(furnace_manufacturer_id).publish_state(idbuf);
+            }
     - packet_type: 0x82 # Status data
       target_device_type: 0x02
       register_polling: true
@@ -196,6 +205,41 @@ sensor:
     unit_of_measurement: "F"
     icon: "mdi:thermometer"
     accuracy_decimals: 4
+  - platform: comfortnet
+    name: "Furnace Menu Heating Trim"
+    data_key: "GOODMAN_HEAT_TRIM_PERCENT"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Heating On Setting"
+    data_key: "GOODMAN_HEAT_ON_DELAY"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Heating Off Setting"
+    data_key: "GOODMAN_HEAT_OFF_DELAY"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Heating Adjustment"
+    data_key: "GOODMAN_HEAT_ADJUSTMENT"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Cooling Capacity"
+    data_key: "GOODMAN_COOLING_CAPACITY_KBTU"
+    unit_of_measurement: "kBTU"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Cooling Trim"
+    data_key: "GOODMAN_COOLING_TRIM_PERCENT"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Cooling On Setting"
+    data_key: "GOODMAN_COOLING_ON_DELAY"
+    accuracy_decimals: 0
+  - platform: comfortnet
+    name: "Furnace Menu Cooling Off Setting"
+    data_key: "GOODMAN_COOLING_OFF_DELAY"
+    accuracy_decimals: 0
 
 text_sensor:
   - platform: template
@@ -213,18 +257,69 @@ text_sensor:
     id: furnace_manufacturer_id
     icon: "mdi:information-box"
     entity_category: "diagnostic"
-  - platform: template
+  - platform: comfortnet
     name: "Furnace Model Number"
     id: furnace_model_num
+    data_key: "GOODMAN_MENU_MODEL_NUMBER_RAW"
     icon: "mdi:information-box"
     entity_category: "diagnostic"
-  - platform: template
+  - platform: comfortnet
     name: "Furnace Serial Number"
     id: furnace_serial_num
+    data_key: "GOODMAN_MENU_SERIAL_NUMBER_RAW"
     icon: "mdi:information-box"
     entity_category: "diagnostic"
-  - platform: template
+  - platform: comfortnet
     name: "Furnace SW Version"
     id: furnace_sw
+    data_key: "GOODMAN_MENU_SOFTWARE_VERSION_RAW"
     icon: "mdi:information-box"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Root"
+    data_key: "GOODMAN_MENU_ROOT"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault History"
+    data_key: "GOODMAN_FAULT_HISTORY"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault Slot 1"
+    data_key: "GOODMAN_FAULT_SLOT_1"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault Slot 2"
+    data_key: "GOODMAN_FAULT_SLOT_2"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault Slot 3"
+    data_key: "GOODMAN_FAULT_SLOT_3"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault Slot 4"
+    data_key: "GOODMAN_FAULT_SLOT_4"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault Slot 5"
+    data_key: "GOODMAN_FAULT_SLOT_5"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Fault Slot 6"
+    data_key: "GOODMAN_FAULT_SLOT_6"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Clear Fault Options"
+    data_key: "GOODMAN_CLEAR_FAULT_OPTIONS"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Operating Mode Raw"
+    data_key: "GOODMAN_MODE_RAW"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu CFM Raw"
+    data_key: "GOODMAN_CFM_RAW"
+    entity_category: "diagnostic"
+  - platform: comfortnet
+    name: "Furnace Menu Cooling Profile"
+    data_key: "GOODMAN_COOLING_PROFILE"
     entity_category: "diagnostic"
