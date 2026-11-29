@@ -49,7 +49,7 @@ static const uint32_t GOODMAN_MENU_POLL_INTERVAL = 5000;
 static const uint32_t PRIMARY_PROBE_MS = 15000;
 static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
 static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
-static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
+static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1800;
 static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 3000;
 static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 1000;
 static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
@@ -485,10 +485,8 @@ void Comfortnet::primary_loop_(uint32_t now) {
        this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) &&
       now - this->primary_last_node_list_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_node_list_at_ = now;
-    const bool active = this->primary_state_ == PrimaryControllerState::ACTIVE;
-    this->queue_primary_frame_(active ? NodeAddress::BROADCAST : this->primary_furnace_address_,
-                               GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE, 0, 0,
-                               MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), !active);
+    this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE, 0, 0,
+                               MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), true);
   }
   if (this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED && !this->primary_address_sent_ &&
       this->primary_node_list_tx_count_ > 0 && !this->primary_waiting_response_ &&
