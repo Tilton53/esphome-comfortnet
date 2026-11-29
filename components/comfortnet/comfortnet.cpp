@@ -2105,7 +2105,7 @@ void Comfortnet::loop() {
                    static_cast<unsigned int>(PRIMARY_REBIND_MAX_PROBES),
                    this->primary_inflight_.method == SendMethod::NO_ROUTE ? "direct" : "node-type routed");
         } else if (this->primary_mode_ && tx_type == MessageType::SET_NETWORK_NODE_LIST) {
-          this->primary_waiting_response_ = true;
+          this->primary_waiting_response_ = this->primary_inflight_.expects_response;
           this->primary_last_tx_at_ = now;
           if (this->primary_node_list_tx_count_++ == 0) {
             this->primary_first_node_list_tx_at_ = now;
