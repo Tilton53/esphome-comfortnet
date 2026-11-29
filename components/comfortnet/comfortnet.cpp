@@ -808,13 +808,14 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     }
     this->primary_waiting_response_ = false;
     this->primary_response_attempts_ = 0;
-    if (matching_direct_ack && (request_type == MessageType::GET_STATUS ||
+    if (matching_direct_ack && (request_type == MessageType::SET_CONTROL_COMMAND ||
+                               request_type == MessageType::GET_STATUS ||
                                request_type == MessageType::GET_CONFIGURATION ||
                                request_type == MessageType::GET_IDENTIFICATION ||
                                request_type == MessageType::GET_SENSOR_DATA ||
                                request_type == MessageType::GET_USER_MENU)) {
       this->primary_r2r_due_ = true;
-      ESP_LOGD(TAG, "Primary direct read 0x%02X acknowledged; scheduling an R2R receive slot",
+      ESP_LOGD(TAG, "Primary direct command/read 0x%02X acknowledged; scheduling an R2R receive slot",
                static_cast<unsigned int>(request_type));
     }
     if (pending != nullptr) {
