@@ -337,6 +337,13 @@ void Comfortnet::queue_primary_frame_(NodeAddress destination, Subnet subnet, Se
 void Comfortnet::queue_primary_routed_(NodeType target_type, MessageType message_type,
                                        const std::vector<uint8_t> &payload) {
   if (target_type == NodeType::GAS_FURNACE) {
+    if (message_type == MessageType::SET_CONTROL_COMMAND) {
+      // ClimateTalk 2.0 Device-Type routed demand command (Subnet 0x02, Meth 0x02, Params 0x0200)
+      this->queue_primary_frame_(NodeAddress::BROADCAST, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NODE_TYPE,
+                                 static_cast<uint8_t>(NodeType::GAS_FURNACE), 0, message_type, payload, false, false,
+                                 GOODMAN_THERMOSTAT_ADDRESS);
+      return;
+    }
     this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE,
                                0, 0, message_type, payload, true, false, GOODMAN_THERMOSTAT_ADDRESS);
     return;
@@ -621,23 +628,6 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
              static_cast<unsigned int>(message.packet_type), command_id,
              static_cast<unsigned int>(message.send_param_1),
              static_cast<unsigned int>(this->pending_messages_.size()));
-
-    const bool is_furnace_cmd = message.packet_type == MessageType::SET_CONTROL_COMMAND &&
-        message.send_method == SendMethod::NODE_TYPE &&
-        message.send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE);
-
-    if (is_furnace_cmd) {
-      // ClimateTalk 2.0 Thermostat-to-Furnace demand broadcast (Subnet 0x02, Method 0x02, Target Type 0x02)
-      this->transmit_message_(NodeAddress::BROADCAST, GOODMAN_THERMOSTAT_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
-                              SendMethod::NODE_TYPE, static_cast<uint8_t>(NodeType::GAS_FURNACE), 0,
-                              this->device_type_, message.packet_type, GOODMAN_APPLICATION_PACKET_NUMBER,
-                              message.payload);
-      this->pending_messages_.pop();
-      this->publish_pending_message_count_();
-      this->primary_last_tx_at_ = now;
-      return;
-    }
-
     const bool direct_furnace = message.send_method == SendMethod::NODE_TYPE &&
         message.send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE);
     this->transmit_message_(direct_furnace ? this->primary_furnace_address_ : NodeAddress::COORDINATOR,
