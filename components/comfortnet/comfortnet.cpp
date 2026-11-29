@@ -391,8 +391,8 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::PROBING &&
       now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_ &&
       !this->primary_discovery_queued_) {
-    // Experimental Goodman discovery filter; still accept only a gas furnace.
-    constexpr uint8_t filter = 0x01;
+    // The discovery byte selects a node type. The captured furnace answered 0x02.
+    constexpr auto filter = NodeType::GAS_FURNACE;
     this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
                                MessageType::NODE_DISCOVERY, {static_cast<uint8_t>(filter)}, false, true);
     this->primary_discovery_queued_ = true;
@@ -623,7 +623,7 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
   }
   // Accept complete unassigned, assigned, or routed header pairs. Require
   // the exact assignment bytes written to the bus rather than re-parsing them.
-  const bool unassigned_header = source == NodeAddress::BROADCAST && subnet == Subnet::BROADCAST;
+  const bool unassigned_header = static_cast<uint8_t>(source) == 0x00 && static_cast<uint8_t>(subnet) == 0x00;
   const bool assigned_header = source == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET;
   const bool routed_header = source == NodeAddress::COORDINATOR && subnet == GOODMAN_PRIMARY_SUBNET;
   const bool valid_furnace_address_ack =
