@@ -2,9 +2,7 @@
 
 ## Unreleased
 
-- Deploy the Home Assistant furnace with one device YAML plus local secrets.
-  Fetch the shared configuration and C++ components from the same configurable
-  Git revision, and retain a working-tree entry point for development.
+No pending changes.
 
 ## Commit history
 
@@ -12,6 +10,10 @@ Entries are listed newest first and describe what each commit changed at the tim
 
 ### 2026-11-29
 
+- `7c3ead3` — Complete single-file furnace deployment by adding the shared Git
+  package, C++ support component, and working-tree development entry point.
+- `e3f1c26` — Switch the Home Assistant device configuration to fetch shared
+  configuration and components from one configurable Git revision.
 - `d55131c` — Add default-off, manual-only Home Assistant PID autotune. Gate the
   heat-only trial on commissioned fixed-open airflow and fresh furnace status,
   publish proposed gains to Home Assistant History without changing the normal
