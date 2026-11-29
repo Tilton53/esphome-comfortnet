@@ -51,6 +51,9 @@ static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
 static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
 static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
 static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
+static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
+static const uint8_t PRIMARY_REBIND_MIN_NODE_LISTS = 4;
+static const uint8_t PRIMARY_REBIND_MAX_PROBES = 4;  // Initial probe plus three retries.
 static const uint32_t PRIMARY_DEMAND_INTERVAL_MS = 3000;
 static const uint32_t PRIMARY_STATUS_INTERVAL_MS = 5000;
 static const uint32_t PRIMARY_MINIMUM_SLOT_DELAY_MS = 100;
@@ -399,8 +402,8 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::PROBING &&
       now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_ &&
       !this->primary_discovery_queued_) {
-    // The discovery byte selects a node type. The captured furnace answered 0x02.
-    constexpr auto filter = NodeType::GAS_FURNACE;
+    // Try the wildcard first, then the furnace-specific filter seen in the capture.
+    const auto filter = this->primary_discovery_attempts_ == 0 ? NodeType::ANY : NodeType::GAS_FURNACE;
     this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
                                MessageType::NODE_DISCOVERY, {static_cast<uint8_t>(filter)}, false, true);
     this->primary_discovery_queued_ = true;
@@ -420,7 +423,8 @@ void Comfortnet::primary_loop_(uint32_t now) {
       this->primary_state_ = PrimaryControllerState::ADVERTISING_UNCONFIRMED;
       this->primary_furnace_address_ = GOODMAN_FURNACE_ADDRESS;
       this->primary_last_node_list_at_ = now - PRIMARY_NODE_LIST_INTERVAL_MS;
-      this->primary_last_status_at_ = now - PRIMARY_STATUS_INTERVAL_MS;
+      this->primary_node_list_tx_count_ = 0;
+      this->primary_rebind_probe_attempts_ = 0;
       ESP_LOGW(TAG, "Primary discovery unanswered; advertising 0x14 and probing the existing furnace address with 0x0E");
     }
   }
@@ -450,10 +454,27 @@ void Comfortnet::primary_loop_(uint32_t now) {
   }
   if (this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED && !this->primary_address_sent_ &&
       this->primary_node_list_tx_count_ > 0 && !this->primary_waiting_response_ &&
-      this->message_queued_ == QueuedMessageType::NONE && this->primary_tx_queue_.empty() &&
-      now - this->primary_last_status_at_ >= PRIMARY_STATUS_INTERVAL_MS) {
-    this->primary_last_status_at_ = now;
-    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
+      this->message_queued_ == QueuedMessageType::NONE && this->primary_tx_queue_.empty()) {
+    if (this->primary_rebind_probe_attempts_ < PRIMARY_REBIND_MAX_PROBES &&
+        this->primary_node_list_tx_count_ > this->primary_rebind_probe_attempts_) {
+      if (this->primary_rebind_probe_attempts_ % 2 == 0) {
+        this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
+      } else {
+        this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE,
+                                   0, 0, MessageType::GET_IDENTIFICATION, {}, true, false,
+                                   GOODMAN_THERMOSTAT_ADDRESS);
+      }
+    } else if (this->primary_rebind_probe_attempts_ >= PRIMARY_REBIND_MAX_PROBES &&
+               this->primary_node_list_tx_count_ >= PRIMARY_REBIND_MIN_NODE_LISTS &&
+               now - this->primary_first_node_list_tx_at_ >= PRIMARY_REBIND_MIN_ADVERTISE_MS) {
+      ESP_LOGW(TAG, "Primary rebind probes unanswered; retrying discovery after %u node-list transmissions",
+               static_cast<unsigned int>(this->primary_node_list_tx_count_));
+      this->primary_discovery_attempts_ = 0;
+      this->primary_discovery_sent_ = false;
+      this->primary_state_ = PrimaryControllerState::PROBING;
+      this->primary_started_at_ = now - PRIMARY_PROBE_MS;
+      return;
+    }
   }
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
@@ -480,15 +501,10 @@ void Comfortnet::primary_loop_(uint32_t now) {
     this->primary_waiting_response_ = false;
     if (this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED &&
         this->primary_expected_response_ == MessageType::GET_IDENTIFICATION_RESPONSE) {
-      ESP_LOGW(TAG, "Primary 0x0E probe got no matching 0x8E; stopping unconfirmed advertisements and retrying 0x79");
-      // A node-list refresh may have been queued while waiting for 0x8E.
-      // Discard it before restarting discovery so it cannot overtake 0x79.
-      std::queue<PrimaryTxFrame>().swap(this->primary_tx_queue_);
-      this->primary_node_list_tx_count_ = 0;
-      this->primary_discovery_attempts_ = 0;
-      this->primary_discovery_sent_ = false;
-      this->primary_state_ = PrimaryControllerState::PROBING;
-      this->primary_started_at_ = now - PRIMARY_PROBE_MS;
+      ESP_LOGD(TAG, "Primary rebind probe %u/%u got no matching 0x8E",
+               static_cast<unsigned int>(this->primary_rebind_probe_attempts_),
+               static_cast<unsigned int>(PRIMARY_REBIND_MAX_PROBES));
+      this->primary_transmit_next_(now);
       return;
     }
     if (this->primary_expected_response_ == MessageType::SET_ADDRESS_RESPONSE) {
@@ -1943,11 +1959,16 @@ void Comfortnet::loop() {
                    static_cast<unsigned int>(PRIMARY_RESPONSE_TIMEOUT_MS));
         } else if (this->primary_mode_ && tx_type == MessageType::GET_IDENTIFICATION &&
                    this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) {
+          this->primary_rebind_probe_attempts_++;
           this->primary_waiting_response_ = true;
           this->primary_last_tx_at_ = now;
-          ESP_LOGI(TAG, "Primary UART TX 0x0E probe; waiting for 0x8E from furnace address 0x01 subnet 0x02");
+          ESP_LOGI(TAG, "Primary UART TX 0x0E rebind probe %u/%u (%s); waiting for 0x8E",
+                   static_cast<unsigned int>(this->primary_rebind_probe_attempts_),
+                   static_cast<unsigned int>(PRIMARY_REBIND_MAX_PROBES),
+                   this->primary_inflight_.method == SendMethod::NO_ROUTE ? "direct" : "node-type routed");
         } else if (this->primary_mode_ && tx_type == MessageType::SET_NETWORK_NODE_LIST) {
           if (this->primary_node_list_tx_count_++ == 0) {
+            this->primary_first_node_list_tx_at_ = now;
             ESP_LOGI(TAG, "Primary UART TX first SET_NETWORK_NODE_LIST (0x14): furnace assignment %s",
                      this->primary_state_ == PrimaryControllerState::ACTIVE ? "confirmed" : "unconfirmed");
           }
