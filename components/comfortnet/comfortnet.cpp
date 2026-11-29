@@ -65,16 +65,6 @@ static constexpr NodeAddress GOODMAN_THERMOSTAT_ADDRESS = static_cast<NodeAddres
 static constexpr NodeAddress GOODMAN_FURNACE_ADDRESS = static_cast<NodeAddress>(0x01);
 static constexpr uint8_t GOODMAN_APPLICATION_PACKET_NUMBER = 0x20;
 
-static bool uses_primary_telemetry_route_(MessageType message_type) {
-  return message_type == MessageType::GET_STATUS || message_type == MessageType::GET_CONFIGURATION ||
-         message_type == MessageType::GET_USER_MENU;
-}
-
-static bool is_primary_routed_furnace_reply_(NodeAddress source, Subnet subnet, SendMethod method, uint8_t route) {
-  return source == GOODMAN_PRIMARY_ADDRESS && (subnet == GOODMAN_PRIMARY_SUBNET || subnet == GOODMAN_EQUIPMENT_SUBNET) &&
-         method == SendMethod::NODE_TYPE && route == static_cast<uint8_t>(NodeType::GAS_FURNACE);
-}
-
 struct UserMenuSelector {
   uint8_t menu_file;
   uint8_t main_menu;
@@ -346,7 +336,7 @@ void Comfortnet::queue_primary_frame_(NodeAddress destination, Subnet subnet, Se
 
 void Comfortnet::queue_primary_routed_(NodeType target_type, MessageType message_type,
                                        const std::vector<uint8_t> &payload) {
-  if (target_type == NodeType::GAS_FURNACE && !uses_primary_telemetry_route_(message_type)) {
+  if (target_type == NodeType::GAS_FURNACE) {
     this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE,
                                0, 0, message_type, payload, true, false, GOODMAN_THERMOSTAT_ADDRESS);
     return;
@@ -583,7 +573,7 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::ACTIVE && this->primary_r2r_due_) {
     // The experimental Goodman grant uses literal packet byte 0x00, not
     // PACKET_NUMBER(true, false), which sets bit 0x80 in this component.
-    this->transmit_message_(this->primary_furnace_address_, GOODMAN_THERMOSTAT_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
+    this->transmit_message_(this->primary_furnace_address_, GOODMAN_PRIMARY_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
                             SendMethod::NO_ROUTE, 0, 0, this->device_type_, MessageType::REQUEST_TO_RECEIVE_RESPONSE,
                             0x00, std::vector<uint8_t>{});
     return;
@@ -611,8 +601,7 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
              static_cast<unsigned int>(message.send_param_1),
              static_cast<unsigned int>(this->pending_messages_.size()));
     const bool direct_furnace = message.send_method == SendMethod::NODE_TYPE &&
-        message.send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE) &&
-        !uses_primary_telemetry_route_(message.packet_type);
+        message.send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE);
     this->transmit_message_(direct_furnace ? this->primary_furnace_address_ : NodeAddress::COORDINATOR,
                             GOODMAN_THERMOSTAT_ADDRESS,
                             direct_furnace ? GOODMAN_EQUIPMENT_SUBNET : GOODMAN_PRIMARY_SUBNET,
@@ -771,27 +760,18 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     const PendingMessage *pending = this->primary_inflight_from_pending_ && !this->pending_messages_.empty()
         ? &this->pending_messages_.front() : nullptr;
     const auto request_type = pending != nullptr ? pending->packet_type : this->primary_inflight_.message_type;
-    const bool routed_furnace_request =
-        (pending != nullptr ? pending->send_method : this->primary_inflight_.method) == SendMethod::NODE_TYPE &&
-        (pending != nullptr ? pending->send_param_1 : this->primary_inflight_.parameter_1) ==
-            static_cast<uint8_t>(NodeType::GAS_FURNACE) && uses_primary_telemetry_route_(request_type);
     const bool direct_request = pending != nullptr
         ? pending->send_method == SendMethod::NODE_TYPE &&
-              pending->send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE) && !routed_furnace_request
+              pending->send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE)
         : this->primary_inflight_.method == SendMethod::NO_ROUTE &&
               this->primary_inflight_.subnet == GOODMAN_EQUIPMENT_SUBNET;
-    const bool routed_furnace_reply = source_type == NodeType::GAS_FURNACE &&
-        is_primary_routed_furnace_reply_(source, subnet, method, parameter_1);
     const bool matching_response = request_type != MessageType::REQUEST_TO_RECEIVE_RESPONSE &&
         message_type == this->primary_expected_response_;
     const bool matching_direct_ack = direct_request && direct_dataflow_ack && message_type == request_type;
-    if ((direct_request && !direct_furnace_reply) ||
-        (routed_furnace_request && ((!routed_furnace_reply && !direct_furnace_reply) || payload_len == 0 ||
-                                    (dataflow_envelope && (dataflow_ack || payload[ACK_POS] == R2R_NACK)))) ||
-        (!matching_response && !matching_direct_ack)) {
+    if ((direct_request && !direct_furnace_reply) || (!matching_response && !matching_direct_ack)) {
       return;
     }
-    if (pending != nullptr && request_type == MessageType::GET_USER_MENU &&
+    if (pending != nullptr && request_type == MessageType::GET_USER_MENU && !matching_direct_ack &&
         (payload_len < USER_MENU_REQUEST_SIZE || pending->payload.size() != USER_MENU_REQUEST_SIZE ||
          std::memcmp(payload, pending->payload.data(), USER_MENU_REQUEST_SIZE - 1) != 0)) {
       return;
@@ -825,9 +805,13 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     }
     this->primary_inflight_from_pending_ = false;
   }
-  if (message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE && direct_dataflow_ack) {
+  if (message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE && dataflow_ack && assigned_header &&
+      method == SendMethod::NO_ROUTE && source_type == NodeType::GAS_FURNACE &&
+      (destination == GOODMAN_THERMOSTAT_ADDRESS ||
+       (destination == GOODMAN_PRIMARY_ADDRESS && this->primary_r2r_rx_window_))) {
     this->last_r2r_time_ = now;
   }
+  (void) parameter_1;
 }
 
 void Comfortnet::set_manufacturer_id(uint16_t manufacturer_id) {
@@ -1442,10 +1426,11 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
   uint8_t payload_len = data[PAYLOAD_LENGTH_POS];
   // Packet data with len=payload_len
   const uint8_t *payload = data + PACKET_HEADER_SIZE;
-  const bool primary_furnace_rx = !is_tx && this->primary_mode_ &&
-      dst_adr == GOODMAN_THERMOSTAT_ADDRESS && source_node_type == NodeType::GAS_FURNACE &&
-      ((src_adr == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET &&
-        send_method == SendMethod::NO_ROUTE) || is_primary_routed_furnace_reply_(src_adr, subnet, send_method, send_param_1));
+  const bool primary_furnace_rx = !is_tx && this->primary_mode_ && source_node_type == NodeType::GAS_FURNACE &&
+      src_adr == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET &&
+      send_method == SendMethod::NO_ROUTE &&
+      (dst_adr == GOODMAN_THERMOSTAT_ADDRESS ||
+       (dst_adr == GOODMAN_PRIMARY_ADDRESS && this->primary_r2r_rx_window_));
   const bool primary_ack_envelope = primary_furnace_rx && PACKET_IS_DATAFLOW(packet_number) &&
       payload_len == 1 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE &&
       (payload[ACK_POS] == R2R_ACK || payload[ACK_POS] == R2R_NACK);
