@@ -575,7 +575,7 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
     // PACKET_NUMBER(true, false), which sets bit 0x80 in this component.
     this->transmit_message_(this->primary_furnace_address_, GOODMAN_PRIMARY_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
                             SendMethod::NO_ROUTE, 0, 0, this->device_type_, MessageType::REQUEST_TO_RECEIVE_RESPONSE,
-                            0x00, std::vector<uint8_t>{});
+                            PACKET_NUMBER(true, false), std::vector<uint8_t>{});
     return;
   }
   // Pending demand/poll transactions must not overtake an assignment or
