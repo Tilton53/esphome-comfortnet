@@ -18,6 +18,8 @@ substitutions:
   board: esp32dev
   variant: esp32
   framework: esp-idf
+  # This ESPHome node acts as the thermostat/controller, not a gateway.
+  device_type: "0x01"
   ct_version: "2"
   comfortnet_update_interval: 10s
 
@@ -36,6 +38,16 @@ api:
     key: !secret comfortnet_furnace__encryption_key
   on_client_connected:
     - lambda: id(home_assistant_api_connected) = true;
+    # Home Assistant sensor imports can remain NAN until their source entity
+    # publishes an update. After the API client is ready, request fresh values
+    # for the two hallway sources used by the control loop.
+    - delay: 2s
+    - homeassistant.action:
+        action: homeassistant.update_entity
+        data:
+          entity_id:
+            - sensor.home_temperature
+            - sensor.home_humidity
   on_client_disconnected:
     - lambda: id(home_assistant_api_connected) = false;
 ota:
@@ -60,11 +72,23 @@ sensor:
     id: hallway_temperature_f
     name: "Hallway Temperature Source (Home Assistant)"
     entity_id: sensor.home_temperature
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    on_value:
+      then:
+        - lambda: |-
+            ESP_LOGI("hvac_sensor", "HA hallway temperature received: %.1f F", x);
 
   - platform: homeassistant
     id: hallway_humidity
     entity_id: sensor.home_humidity
     internal: true
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    on_value:
+      then:
+        - lambda: |-
+            ESP_LOGI("hvac_sensor", "HA hallway humidity received: %.1f%%", x);
 
   - platform: dallas_temp
     one_wire_id: bus_21
@@ -72,6 +96,10 @@ sensor:
     id: dallas_return_temp
     name: "return_temp"
     update_interval: 15s
+    on_value:
+      then:
+        - lambda: |-
+            ESP_LOGI("hvac_sensor", "Dallas return temperature received: %.2f C", x);
 
   - platform: dallas_temp
     one_wire_id: bus_21
@@ -199,11 +227,14 @@ text_sensor:
       const float difference_f = fabsf(hallway_f - return_f);
       if (difference_f > id(max_hallway_return_delta_f).state) {
         char message[80];
-        snprintf(message, sizeof(message), "Mismatch %.1f F exceeds %.1f F limit",
-                 difference_f, id(max_hallway_return_delta_f).state);
+        snprintf(message, sizeof(message), "Mismatch: HA %.1f F, return %.1f F, delta %.1f F (limit %.1f)",
+                 hallway_f, return_f, difference_f, id(max_hallway_return_delta_f).state);
         return {message};
       }
-      return {"OK"};
+      char message[80];
+      snprintf(message, sizeof(message), "OK: HA %.1f F, return %.1f F, delta %.1f F",
+               hallway_f, return_f, difference_f);
+      return {message};
 
 globals:
   - id: home_assistant_api_connected
