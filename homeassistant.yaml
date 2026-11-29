@@ -45,9 +45,11 @@ api:
     - homeassistant.action:
         action: homeassistant.update_entity
         data:
-          entity_id:
-            - sensor.home_temperature
-            - sensor.home_humidity
+          entity_id: sensor.home_temperature
+    - homeassistant.action:
+        action: homeassistant.update_entity
+        data:
+          entity_id: sensor.home_humidity
   on_client_disconnected:
     - lambda: id(home_assistant_api_connected) = false;
 ota:
@@ -453,7 +455,7 @@ interval:
   #    wants conditioning but the hallway guard blocks that source operation.
   # A sensor mismatch always suppresses heat/cool. Hallway remains the master;
   # room sensors can request modulation and damper changes, not replace it.
-  - interval: 1min
+  - interval: 15sec
     then:
       - lambda: |-
           // The HA room sensor reports °F while the Dallas return probe reports
