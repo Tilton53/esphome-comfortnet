@@ -125,6 +125,81 @@ alone does not establish airflow safety.
 
 Contributions to the ESPHome-comfortnet are welcome and encouraged! If you're looking to help out and need inspiration, please check out [the list of open issues](https://github.com/esphome-comfortnet/esphome-comfortnet/issues).
 
+## Supply heat protection and autotune verification
+
+The Home Assistant thermostat supervisor uses the local Dallas **supply** probe
+for its heat limit; the separate Dallas **return** probe still serves the
+hallway/return agreement check. On boot there is no usable supply reading. A
+nonfinite delivery invalidates the reading even if the preceding one was good;
+35 seconds without a delivery makes it stale (15-second polls, one missed
+update plus 5 seconds of margin). This takes effect on the next 15-second
+supervisor pass. A fresh finite delivery can recover heat subject to every
+other limit. A nonfinite ceiling also blocks heat. Valid readings still derate
+linearly in the final 3 °C below the ceiling and block heat at or above it.
+Look for `supply_guard=` in `hvac_supervisor` and before/after percentages in
+`safety_limit` when the guard acts on a nonzero heat request.
+
+This is a supervisor request limit, not a board-level interlock or instant
+shutdown. The supervisor still requests fan, optional Dry, heat, and cool in
+that order, with the existing two-minute leases. In primary mode a zero heat
+request replaces the cached demand; later transmission depends on bus state,
+queue depth, and inactive-channel rules (primary mode may omit heat=0 when
+cooling is active). In non-primary mode a valid zero can enter the pending
+queue when joined. Neither result proves what the board received or did, and
+earlier demand may still be effective. Reported airflow and climate action are
+not command acknowledgments. The existing low-level manual ComfortNet services
+are outside this supervisor guard. Keep the furnace's own protections in service.
+
+### Run the native-only autotune checks
+
+Use a POSIX development machine with a C++20 toolchain, Ninja, and ESPHome
+**2026.11.1** installed in the Python environment. From the repository root:
+
+```sh
+python tests/run_autotune_host.py
+```
+
+The runner checks the exact version, builds a standalone ESPHome host program
+in a temporary directory, and runs each scenario in a fresh process. It never
+uses the production configuration, ComfortNet, physical outputs, Home
+Assistant, or an upload endpoint. Each scenario selects a heat-only or
+cool-only stock PID and an in-memory sink. No room calls or companion overrides
+can drive it. Start requires explicit mode, fresh inputs, simulated bus-ready,
+and four simulated open proofs. Faults latch the sink off: invalid or stale
+sensor, lost bus or damper proof, timeout (120 simulated seconds), explicit
+cancel, or a safety clamp including near-target cutoff. Supply derating aborts
+the heat fixture as well. These are scripted gate and lifecycle checks, not
+plant-model tuning, equipment tests, or proof of hardware timing.
+
+In the pinned source, the public PID actions start autotune or reset the
+integral term; there is no public cancel action or method. The tuner advances
+on sensor deliveries even with climate OFF. The cancel scenario latches the
+sink off, calls climate OFF, and restores Kp 0.4, Ki 0.00015, and Kd 0.0 through
+the public setters and checks all three getters. An externally supplied
+synthetic waveform then lets the unfinished tuner complete and overwrite
+those gains while stock output and the gated sink stay zero. This waveform
+checks the lifecycle with the sink disarmed; no clamp is bypassed. Restoring
+again after completion survives another sample but is not a cancellation
+strategy. The fixture exits rather than rearming that instance. A fresh
+process with the same host preferences starts at the configured baseline,
+even after deliberately leaving non-baseline runtime gains in RAM and syncing
+climate state. Stock preferences store settings such as mode and setpoint,
+not PID gains. No trial value is written to configuration or promoted.
+
+### Before any physical or live commissioning
+
+No live tuner or enable switch is included. Do not consider supervised live
+autotune until shadow zoning has been reviewed, every damper has continuously
+monitored open-position proof, and airflow and static pressure are within
+equipment limits. Require fresh equipment-side proof of control and command
+application, independent of local queue/cache acceptance, with a verified
+stop or lease-expiry path on loss of control. Require exclusive authority over
+one selected heat or cool mode, with no room calls, overrides, manual commands,
+or competing controllers. Verify fail-closed cancellation and stable baseline
+restoration on the exact deployed version. Keep all board and supervisor
+protections; if a clamp prevents oscillation, abort rather than relaxing it.
+No physical testing or deployment was performed for these checks.
+
 Contributors will want to install esphome and pre-commit, then install pre-commit hooks for your forked repo:
 
 ```bash

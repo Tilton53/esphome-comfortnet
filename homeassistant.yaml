@@ -69,6 +69,7 @@ esphome:
   includes:
     - <tuple>
     - packages/room_shadow.h
+    - packages/supply_heat_guard.h
 
 # Keep the existing Home Assistant and network configuration.
 api:
@@ -279,6 +280,7 @@ sensor:
     name: "supply_temp"
     update_interval: 15s
     on_value:
+      - lambda: supply_heat_guard::dallas_supply().deliver(x, millis());
       - script.execute: check_thermal_observation_inputs
 
   - platform: template
@@ -546,7 +548,7 @@ number:
     on_value:
       - script.execute: check_thermal_observation_inputs
     # Soft-throttles heat demand starting 3 °C below this target and cuts heat
-    # to 0% if supply_temp reaches this ceiling.
+    # to 0% if supply_temp reaches this ceiling or the reading is unavailable.
 
 select:
   # ESPHome PID climate exposes its native HEAT/COOL/OFF choices. This
@@ -919,23 +921,16 @@ interval:
               id(dry_demand_was_queued) = dehumidification_percent > 0;
             }
           }
-          // Supply-air thermal protection: smoothly throttle heat demand starting
-          // 3.0 °C below max_supply_temp_c and force 0% at or above the limit.
-          const float supply_c = id(dallas_supply_temp).state;
-          const float max_supply_c = id(max_supply_temp_c).state;
-          if (heat_percent > 0 && !isnan(supply_c)) {
-            const float throttle_start_c = max_supply_c - 3.0f;
-            if (supply_c >= max_supply_c) {
-              ESP_LOGW("safety_limit", "Supply temp %.1f C hit limit %.1f C! Cutting heat demand from %d%% to 0%%",
-                       supply_c, max_supply_c, heat_percent);
-              heat_percent = 0;
-            } else if (supply_c > throttle_start_c) {
-              const float scale = (max_supply_c - supply_c) / 3.0f;
-              const int throttled = static_cast<int>(roundf(heat_percent * scale));
-              ESP_LOGW("safety_limit", "Supply temp %.1f C approaching limit %.1f C; throttling heat %d%% -> %d%%",
-                       supply_c, max_supply_c, heat_percent, throttled);
-              heat_percent = throttled;
-            }
+           // Guard the heat command after all request sources/near-target limits.
+           const float max_supply_c = id(max_supply_temp_c).state;
+           auto &supply_probe = supply_heat_guard::dallas_supply();
+           const auto supply_status = supply_probe.status(millis(), max_supply_c);
+           const char *supply_reason = supply_heat_guard::reason(supply_status);
+           if (heat_percent > 0 && supply_status != supply_heat_guard::Status::OK) {
+             const int limited_heat = supply_probe.limit(heat_percent, supply_status, max_supply_c);
+             ESP_LOGW("safety_limit", "Supply guard %s (%.1f C, limit %.1f C): heat %d%% -> %d%%",
+                      supply_reason, id(dallas_supply_temp).state, max_supply_c, heat_percent, limited_heat);
+             heat_percent = limited_heat;
            }
            const bool heat_accepted = id(comfortnet_id).furnace_set_demand(
                comfortnet::CommandType::HEAT_DEMAND, heat_percent, demand_window_minutes);
@@ -946,11 +941,11 @@ interval:
                (!send_dry || dry_accepted);
            ESP_LOGI("hvac_supervisor",
                     "direction=%s pid_heat_pct=%.1f pid_cool_pct=%.1f room_status=%s room_id=%d room_pct=%d "
-                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d",
+                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d supply_guard=%s",
                     heating ? "heat" : (cooling ? "cool" : "none"),
                     id(pid_heat_demand) * 100.0f, id(pid_cool_demand) * 100.0f,
                     room_status, winning_zone, max_zone_req, heat_percent, cool_percent,
-                    fan_percent, dehumidification_percent, send_dry, commands_accepted);
+                    fan_percent, dehumidification_percent, send_dry, commands_accepted, supply_reason);
            // Use the final vector, not climate action. Exclude companion overrides,
            // even if an override happens to request all zeros on this pass.
            id(check_thermal_observation_inputs).execute();
@@ -1008,14 +1003,14 @@ script:
           const float raw_humidity = id(hallway_humidity).state;
           const float return_f = id(dallas_return_temp).state * (9.0f / 5.0f) + 32.0f;
           const float max_delta_f = id(max_hallway_return_delta_f).state;
-          const float supply_c = id(dallas_supply_temp).state;
-          const float max_supply_c = id(max_supply_temp_c).state;
+          const auto supply_status = supply_heat_guard::dallas_supply().status(millis(), id(max_supply_temp_c).state);
           id(thermal_inputs_healthy) = std::isfinite(id(hallway_temperature_f).state) &&
               std::isfinite(hallway_f) && std::isfinite(humidity) &&
               std::isfinite(raw_humidity) && raw_humidity >= 0.0f && raw_humidity <= 100.0f &&
               std::isfinite(return_f) && std::isfinite(max_delta_f) &&
               fabsf(hallway_f - return_f) <= max_delta_f &&
-              std::isfinite(supply_c) && std::isfinite(max_supply_c) && supply_c < max_supply_c;
+              (supply_status == supply_heat_guard::Status::OK ||
+               supply_status == supply_heat_guard::Status::DERATING);
           if (!id(thermal_inputs_healthy)) {
             id(thermal_window_interrupted) = true;
             id(thermal_command_class) = 0;

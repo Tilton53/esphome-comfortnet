@@ -1,0 +1,47 @@
+"""Build and execute only the pinned ESPHome native synthetic fixture."""
+
+from importlib.metadata import version
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+def main():
+    installed = version("esphome")
+    if installed != "2026.11.1":
+        raise SystemExit(f"Requires ESPHome exactly 2026.11.1 (found {installed})")
+
+    tests = Path(__file__).resolve().parent
+    with TemporaryDirectory(prefix="autotune-host-") as tmp:
+        root = Path(tmp)
+        (root / "tests").mkdir()
+        (root / "packages").mkdir()
+        for rel in ("tests/autotune_host.yaml", "tests/autotune_host.h", "packages/supply_heat_guard.h"):
+            shutil.copyfile(tests.parent / rel, root / rel)
+        env = {
+            **os.environ,
+            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
+            "ESPHOME_PREFDIR": str(root / "prefs"),
+            "ESPHOME_BUILD_PATH": str(root / "build"),
+        }
+        yaml = root / "tests/autotune_host.yaml"
+        subprocess.run([sys.executable, "-m", "esphome", "compile", str(yaml)], env=env, check=True, timeout=180)
+        programs = list(root.rglob("program"))
+        if len(programs) != 1 or not programs[0].is_file():
+            raise SystemExit("Expected exactly one native executable")
+        cases = (
+            "heat-near-target", "cool-near-target", "target-cutoff", "supply-derating", "supply-limit",
+            "invalid-supply", "stale-supply", "invalid-sensor", "stale", "lost-bus", "damper-lost", "timeout", "cancel",
+            "restart",
+        )
+        for case in cases:
+            if case == "restart" and (root / "prefs/autotune-host.prefs").stat().st_size == 0:
+                raise SystemExit("Cancel case did not write test preferences")
+            subprocess.run(programs, env={**env, "AUTOTUNE_CASE": case}, check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

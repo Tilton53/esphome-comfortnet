@@ -1,0 +1,50 @@
+# Native executable only. No communication endpoints or physical I/O.
+esphome:
+  name: autotune-host
+  min_version: 2026.11.1
+  includes:
+    - ../packages/supply_heat_guard.h
+    - autotune_host.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: autotune_host::run(*id(heat_pid), *id(cool_pid), *id(heat_temp), *id(cool_temp));
+
+host:
+
+sensor:
+  - platform: template
+    id: heat_temp
+    update_interval: never
+  - platform: template
+    id: cool_temp
+    update_interval: never
+
+output:
+  - platform: template
+    type: float
+    id: heat_sink
+    write_action:
+      - lambda: autotune_host::write(autotune_host::Mode::HEAT, state);
+  - platform: template
+    type: float
+    id: cool_sink
+    write_action:
+      - lambda: autotune_host::write(autotune_host::Mode::COOL, state);
+
+climate:
+  - platform: pid
+    id: heat_pid
+    sensor: heat_temp
+    heat_output: heat_sink
+    default_target_temperature: 20 °C
+    control_parameters: &baseline
+      kp: 0.4
+      ki: 0.00015
+      kd: 0.0
+  - platform: pid
+    id: cool_pid
+    sensor: cool_temp
+    cool_output: cool_sink
+    default_target_temperature: 20 °C
+    control_parameters: *baseline
