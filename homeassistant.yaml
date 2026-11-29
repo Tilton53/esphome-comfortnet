@@ -1,0 +1,597 @@
+# ESPHome ComfortNet furnace interface
+# Replaces the former pool-heater UART bridge and packet handling.
+# ComfortNet bus: RS-485 transceiver connected to GPIO17 (TX) / GPIO16 (RX).
+
+external_components:
+  - source: github://Tilton53/esphome-comfortnet@main
+    components: [comfortnet]
+    refresh: always
+
+substitutions:
+  name: "furnace"
+  friendly_name: "furnance"
+  device_description: "furnance"
+  logger_level: "DEBUg"
+  tx_pin: GPIO19
+  rx_pin: GPIO18
+  platform: esp32
+  board: esp32dev
+  variant: esp32
+  framework: esp-idf
+  ct_version: "2"
+  comfortnet_update_interval: 10s
+
+packages:
+  comfortnet:
+    url: https://github.com/Tilton53/esphome-comfortnet
+    files:
+      - comfortnet_base.yaml
+      - comfortnet_furnace.yaml
+    ref: main
+    refresh: always
+
+# Keep the existing Home Assistant and network configuration.
+api:
+  encryption:
+    key: !secret comfortnet_furnace__encryption_key
+  on_client_connected:
+    - lambda: id(home_assistant_api_connected) = true;
+  on_client_disconnected:
+    - lambda: id(home_assistant_api_connected) = false;
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+web_server:
+
+one_wire:
+  - platform: gpio
+    pin: GPIO21
+    id: bus_21
+
+sensor:
+  # Home Assistant room entities are expected to report °F; Dallas sensors use
+  # ESPHome's native °C values. Return air is verified against the hallway sensor.
+  - platform: homeassistant
+    id: hallway_temperature_f
+    name: "Hallway Temperature Source (Home Assistant)"
+    entity_id: sensor.home_temperature
+
+  - platform: homeassistant
+    id: hallway_humidity
+    entity_id: sensor.home_humidity
+    internal: true
+
+  - platform: dallas_temp
+    one_wire_id: bus_21
+    address: 0xe6000000db84dc28
+    id: dallas_return_temp
+    name: "return_temp"
+    update_interval: 15s
+
+  - platform: dallas_temp
+    one_wire_id: bus_21
+    address: 0xcf000000d8375128
+    name: "after_cleaner"
+    update_interval: 15s
+
+  - platform: dallas_temp
+    one_wire_id: bus_21
+    address: 0x65000000dc2fbb28
+    id: dallas_supply_temp
+    name: "supply_temp"
+    update_interval: 15s
+
+  # Four initial room slots. Replace sensor.room_N_temperature with real HA
+  # entity IDs (reported in °F). Unavailable rooms are ignored and stay open.
+  # To add a fifth room, add its HA sensor, a damper switch, and include its ID
+  # in the zone_temps/close_zone selection logic below; increase the maximum-
+  # dampened-rooms number limit at the same time.
+  - platform: homeassistant
+    id: zone_1_temperature_f
+    entity_id: sensor.room_1_temperature
+    internal: true
+  - platform: homeassistant
+    id: zone_2_temperature_f
+    entity_id: sensor.room_2_temperature
+    internal: true
+  - platform: homeassistant
+    id: zone_3_temperature_f
+    entity_id: sensor.room_3_temperature
+    internal: true
+  - platform: homeassistant
+    id: zone_4_temperature_f
+    entity_id: sensor.room_4_temperature
+    internal: true
+
+  - platform: template
+    name: "Hallway Temperature (Thermostat)"
+    id: hallway_temperature_c
+    device_class: temperature
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      const float hallway_f = id(hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (isnan(hallway_f) || isnan(return_c)) {
+        return NAN;
+      }
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      if (fabsf(hallway_f - return_f) > id(max_hallway_return_delta_f).state) return NAN;
+      return (id(hallway_temperature_f).state - 32.0f) * (5.0f / 9.0f);
+
+  - platform: template
+    name: "Hallway to Return Temperature Difference"
+    id: hallway_return_delta_f
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      const float hallway_f = id(hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (isnan(hallway_f) || isnan(return_c)) {
+        return NAN;
+      }
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      return fabsf(hallway_f - return_f);
+
+  - platform: template
+    name: "Supply-to-Return Air Temperature Difference"
+    id: supply_return_temperature_difference
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      if (isnan(id(dallas_supply_temp).state) || isnan(id(dallas_return_temp).state)) {
+        return NAN;
+      }
+      return id(dallas_supply_temp).state - id(dallas_return_temp).state;
+
+  - platform: template
+    name: "Building Thermal Rate"
+    id: building_thermal_rate
+    unit_of_measurement: "°F/h"
+    accuracy_decimals: 2
+    update_interval: 15min
+    lambda: |-
+      const float hallway_f = id(hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (isnan(hallway_f) || isnan(return_c)) {
+        return NAN;
+      }
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      if (fabsf(hallway_f - return_f) > id(max_hallway_return_delta_f).state) return NAN;
+      const float current_f = id(hallway_temperature_f).state;
+      const uint32_t now_ms = millis();
+      if (!id(thermal_sample_initialized)) {
+        id(thermal_sample_temperature_f) = current_f;
+        id(thermal_sample_time_ms) = now_ms;
+        id(thermal_sample_initialized) = true;
+        return NAN;
+      }
+      const uint32_t elapsed_ms = now_ms - id(thermal_sample_time_ms);
+      if (elapsed_ms > 0) {
+        id(building_thermal_rate_value) =
+            (current_f - id(thermal_sample_temperature_f)) * 3600000.0f / elapsed_ms;
+      }
+      id(thermal_sample_temperature_f) = current_f;
+      id(thermal_sample_time_ms) = now_ms;
+      id(thermal_sample_initialized) = true;
+      return id(building_thermal_rate_value);
+
+text_sensor:
+  - platform: template
+    name: "Hallway/Return Sensor Check"
+    id: hallway_return_sensor_check
+    update_interval: 30s
+    lambda: |-
+      const float hallway_f = id(hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (!id(home_assistant_api_connected)) return {"Home Assistant API disconnected"};
+      if (isnan(hallway_f)) return {"sensor.home_temperature unavailable or non-numeric"};
+      if (isnan(return_c)) return {"Dallas return_temp unavailable; check probe address/wiring"};
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      const float difference_f = fabsf(hallway_f - return_f);
+      if (difference_f > id(max_hallway_return_delta_f).state) {
+        char message[80];
+        snprintf(message, sizeof(message), "Mismatch %.1f F exceeds %.1f F limit",
+                 difference_f, id(max_hallway_return_delta_f).state);
+        return {message};
+      }
+      return {"OK"};
+
+globals:
+  - id: home_assistant_api_connected
+    type: bool
+    initial_value: 'false'
+  - id: thermal_sample_initialized
+    type: bool
+    initial_value: 'false'
+  - id: thermal_sample_temperature_f
+    type: float
+    initial_value: '0.0'
+  - id: thermal_sample_time_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: building_thermal_rate_value
+    type: float
+    initial_value: '0.0'
+  - id: pid_heat_demand
+    type: float
+    initial_value: '0.0'
+  - id: pid_cool_demand
+    type: float
+    initial_value: '0.0'
+  # TemplateSelect does not expose a .state member to C++; mirror its selected
+  # option here from set_action so the interval controller can read it safely.
+  - id: furnace_override_mode
+    type: std::string
+    initial_value: '"PID"'
+
+number:
+  # Commissioning controls. The hallway is the PID master; room inputs may
+  # only request demand inside the hallway offset guard. Sensor mismatch makes
+  # the PID input unavailable and blocks heating/cooling demand.
+  - platform: template
+    name: "Maximum Hallway/Return Difference"
+    id: max_hallway_return_delta_f
+    unit_of_measurement: "°F"
+    min_value: 1.0
+    max_value: 10.0
+    step: 0.5
+    initial_value: 3.0
+    optimistic: true
+    # Dallas return sensor is compared to the hallway HA sensor after converting
+    # native Dallas °C to °F. Above this difference, thermal demand is inhibited.
+  - platform: template
+    name: "Maximum Hallway Offset for Room Calls"
+    id: max_hallway_zone_offset_f
+    unit_of_measurement: "°F"
+    min_value: 1.0
+    max_value: 10.0
+    step: 0.5
+    initial_value: 4.0
+    optimistic: true
+    # In HEAT, a room-only call is blocked if hallway is this far above target;
+    # in COOL it is blocked if hallway is this far below target. Fan may run.
+  - platform: template
+    name: "Room Demand Deadband"
+    id: room_demand_deadband_f
+    unit_of_measurement: "°F"
+    min_value: 0.5
+    max_value: 5.0
+    step: 0.5
+    initial_value: 1.0
+    optimistic: true
+    # Rooms within this many °F of the main target do not request demand.
+  - platform: template
+    name: "Maximum Dampened Rooms"
+    id: maximum_dampened_rooms
+    min_value: 0
+    max_value: 4
+    step: 1
+    initial_value: 1
+    optimistic: true
+    # Static-pressure safeguard: logic also limits closure so at least one room
+    # with a valid sensor remains open. Start low and verify system airflow.
+  - platform: template
+    name: "Fan-Only Demand"
+    id: fan_only_demand_percent
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 50
+    optimistic: true
+    # Manual fan demand (0-100%) used for a blocked zone request only.
+  - platform: template
+    name: "Dry Mode Target Humidity"
+    id: dry_target_humidity
+    unit_of_measurement: "%"
+    min_value: 30
+    max_value: 70
+    step: 1
+    initial_value: 55
+    optimistic: true
+    # Dry mode requests dehumidification above this RH target plus 2% hysteresis.
+
+select:
+  # ESPHome PID climate exposes its native HEAT/COOL/OFF choices. This
+  # companion selector adds Fan Only, Dry, and single-setpoint Auto Heat/Cool
+  # while preserving the PID climate as the normal HEAT/COOL controller.
+  # These are a separate override entity, not additional native PID modes.
+  - platform: template
+    name: "Furnace Operating Override"
+    id: furnace_operating_override
+    optimistic: true
+    initial_option: "PID"
+    options:
+      - "PID"
+      - "Auto Heat/Cool"
+      - "Fan Only"
+      - "Dry"
+      - "Off"
+    set_action:
+      - lambda: |-
+          id(furnace_override_mode) = x;
+          ESP_LOGI("furnace_mode", "Operating override: %s", x.c_str());
+switch:
+  # Logic-only placeholders: replace each template switch with an actual relay
+  # output after choosing a 24 V damper driver and assigning safe ESP32 pins.
+  # ON means damper open; OFF means damper closed. Never connect a damper
+  # directly to an ESP32 GPIO.
+  - platform: template
+    name: "Room 1 Damper (logic placeholder)"
+    id: zone_1_damper
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: ESP_LOGD("damper", "Room 1 damper commanded open; output is not wired");
+    turn_off_action:
+      - lambda: ESP_LOGD("damper", "Room 1 damper commanded closed; output is not wired");
+  - platform: template
+    name: "Room 2 Damper (logic placeholder)"
+    id: zone_2_damper
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: ESP_LOGD("damper", "Room 2 damper commanded open; output is not wired");
+    turn_off_action:
+      - lambda: ESP_LOGD("damper", "Room 2 damper commanded closed; output is not wired");
+  - platform: template
+    name: "Room 3 Damper (logic placeholder)"
+    id: zone_3_damper
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: ESP_LOGD("damper", "Room 3 damper commanded open; output is not wired");
+    turn_off_action:
+      - lambda: ESP_LOGD("damper", "Room 3 damper commanded closed; output is not wired");
+  - platform: template
+    name: "Room 4 Damper (logic placeholder)"
+    id: zone_4_damper
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: ESP_LOGD("damper", "Room 4 damper commanded open; output is not wired");
+    turn_off_action:
+      - lambda: ESP_LOGD("damper", "Room 4 damper commanded closed; output is not wired");
+
+output:
+  # PID outputs are cached here; the interval below refreshes ComfortNet's
+  # short-lived demand override instead of flooding the RS-485 command queue.
+  - platform: template
+    id: furnace_pid_heat_output
+    type: float
+    write_action:
+      - lambda: |-
+          id(pid_heat_demand) = state;
+          if (id(pid_heat_demand) < 0.0f) id(pid_heat_demand) = 0.0f;
+          if (id(pid_heat_demand) > 1.0f) id(pid_heat_demand) = 1.0f;
+
+  - platform: template
+    id: furnace_pid_cool_output
+    type: float
+    write_action:
+      - lambda: |-
+          id(pid_cool_demand) = state;
+          if (id(pid_cool_demand) < 0.0f) id(pid_cool_demand) = 0.0f;
+          if (id(pid_cool_demand) > 1.0f) id(pid_cool_demand) = 1.0f;
+
+climate:
+  - platform: pid
+    id: furnace_climate
+    name: "Furnace Thermostat"
+    sensor: hallway_temperature_c
+    heat_output: furnace_pid_heat_output
+    cool_output: furnace_pid_cool_output
+    default_target_temperature: 21.1
+    visual:
+      min_temperature: 10 °C
+      max_temperature: 32 °C
+      temperature_step: 0.5 °C
+    control_parameters:
+      # Conservative commissioning values; tune with the PID autotune feature
+      # after confirming stable room-temperature and supply-air readings.
+      kp: 0.3
+      ki: 0.0001
+      kd: 0.0
+      output_averaging_samples: 10
+    deadband_parameters:
+      threshold_high: 0.2 °C
+      threshold_low: -0.2 °C
+      kp_multiplier: 0.0
+      ki_multiplier: 0.0
+      kd_multiplier: 0.0
+
+interval:
+  # One supervisory pass per minute. ComfortNet demand commands are leases with
+  # a finite duration, so this loop refreshes them before expiration and sends
+  # zero demand when a mode or safety gate does not permit operation.
+  #
+  # Control order:
+  # 1. Validate hallway HA temperature against the Dallas return probe.
+  # 2. Resolve PID/override mode and calculate room calls.
+  # 3. Close only over-conditioned room dampers, within the configured cap.
+  # 4. Gate heat/cool against hallway conditions; request fan-only when a room
+  #    wants conditioning but the hallway guard blocks that source operation.
+  # A sensor mismatch always suppresses heat/cool. Hallway remains the master;
+  # room sensors can request modulation and damper changes, not replace it.
+  - interval: 1min
+    then:
+      - lambda: |-
+          // The HA room sensor reports °F while the Dallas return probe reports
+          // native ESPHome °C. Compare in °F using the adjustable mismatch limit.
+          const float hallway_f = id(hallway_temperature_f).state;
+          const float return_c = id(dallas_return_temp).state;
+          const bool sensors_available = id(home_assistant_api_connected) &&
+              !isnan(hallway_f) && !isnan(return_c);
+          const float return_f = sensors_available ? return_c * (9.0f / 5.0f) + 32.0f : NAN;
+          const bool sensors_agree = sensors_available &&
+              fabsf(hallway_f - return_f) <= id(max_hallway_return_delta_f).state;
+          // PID target is stored in °C; convert once for all zone comparisons.
+          const float target_f = id(furnace_climate).target_temperature * (9.0f / 5.0f) + 32.0f;
+          const float room_deadband = id(room_demand_deadband_f).state;
+          const std::string override_mode = id(furnace_override_mode);
+          // HA room readings are ignored while API data is unavailable; this
+          // also prevents stale room values from making new zone calls.
+          const float zone_temps[4] = {
+              id(home_assistant_api_connected) ? id(zone_1_temperature_f).state : NAN,
+              id(home_assistant_api_connected) ? id(zone_2_temperature_f).state : NAN,
+              id(home_assistant_api_connected) ? id(zone_3_temperature_f).state : NAN,
+              id(home_assistant_api_connected) ? id(zone_4_temperature_f).state : NAN};
+          bool zone_call = false;
+          int valid_zones = 0;
+          struct DamperCandidate { int index; float excess_f; } candidates[4];
+          int candidate_count = 0;
+          bool heating = override_mode == "PID" &&
+              id(furnace_climate).mode == climate::CLIMATE_MODE_HEAT;
+          bool cooling = override_mode == "PID" &&
+              id(furnace_climate).mode == climate::CLIMATE_MODE_COOL;
+          const bool explicit_fan_only = override_mode == "Fan Only";
+          const bool dry_mode = override_mode == "Dry";
+          const bool automatic_mode = override_mode == "Auto Heat/Cool";
+          // In normal PID mode, follow the climate's explicit HEAT/COOL/OFF
+          // mode. Auto Heat/Cool is a companion override around the single PID
+          // target: select one direction outside the deadband, never both.
+          if (automatic_mode && sensors_available) {
+            const float center_error_f = hallway_f - target_f;
+            if (center_error_f < -room_deadband) heating = true;
+            else if (center_error_f > room_deadband) cooling = true;
+          }
+          // A room calls for heat/cool when it is beyond target +/- deadband.
+          // Conversely, a room already over-conditioned is a damper-close
+          // candidate: warm rooms in HEAT, cool rooms in COOL.
+          for (int i = 0; i < 4; i++) {
+            if (isnan(zone_temps[i])) continue;
+            valid_zones++;
+            float excess = 0.0f;
+            if (heating) {
+              if (zone_temps[i] < target_f - room_deadband) zone_call = true;
+              excess = zone_temps[i] - target_f - room_deadband;
+            } else if (cooling) {
+              if (zone_temps[i] > target_f + room_deadband) zone_call = true;
+              excess = target_f - zone_temps[i] - room_deadband;
+            }
+            if (excess > 0.0f) {
+              candidates[candidate_count++] = {i, excess};
+            }
+          }
+          // Prioritize the rooms farthest beyond target so a limited number of
+          // damper closures has the greatest effect on balancing temperatures.
+          for (int i = 0; i < candidate_count; i++) {
+            for (int j = i + 1; j < candidate_count; j++) {
+              if (candidates[j].excess_f > candidates[i].excess_f) {
+                DamperCandidate tmp = candidates[i];
+                candidates[i] = candidates[j];
+                candidates[j] = tmp;
+              }
+            }
+          }
+          bool close_zone[4] = {false, false, false, false};
+          int max_closed = static_cast<int>(roundf(id(maximum_dampened_rooms).state));
+          if (max_closed < 0) max_closed = 0;
+          // Never close more than configured, and always leave at least one
+          // sensor-valid room path open to reduce the risk of excess static
+          // pressure when only a few room sensors are available.
+          const int safe_limit = valid_zones > 0 ? valid_zones - 1 : 0;
+          if (max_closed > safe_limit) max_closed = safe_limit;
+          for (int i = 0; i < candidate_count && i < max_closed; i++) {
+            close_zone[candidates[i].index] = true;
+          }
+          if (close_zone[0] && id(zone_1_damper).state) id(zone_1_damper).turn_off();
+          else if (!close_zone[0] && !id(zone_1_damper).state) id(zone_1_damper).turn_on();
+          if (close_zone[1] && id(zone_2_damper).state) id(zone_2_damper).turn_off();
+          else if (!close_zone[1] && !id(zone_2_damper).state) id(zone_2_damper).turn_on();
+          if (close_zone[2] && id(zone_3_damper).state) id(zone_3_damper).turn_off();
+          else if (!close_zone[2] && !id(zone_3_damper).state) id(zone_3_damper).turn_on();
+          if (close_zone[3] && id(zone_4_damper).state) id(zone_4_damper).turn_off();
+          else if (!close_zone[3] && !id(zone_4_damper).state) id(zone_4_damper).turn_on();
+
+          int heat_percent = 0;
+          int cool_percent = 0;
+          bool room_call_blocked_by_hallway = false;
+          int dehumidification_percent = 0;
+          const float humidity = id(hallway_humidity).state;
+          // Dry mode is independent of temperature PID. Request dehumidification
+          // only for plausible RH data above target + 2% hysteresis; the final
+          // demand is proportional and capped at 100%.
+          if (dry_mode && sensors_agree && !isnan(humidity) &&
+              humidity >= 0.0f && humidity <= 100.0f &&
+              humidity > id(dry_target_humidity).state + 2.0f) {
+            dehumidification_percent = static_cast<int>(fminf(100.0f,
+                (humidity - id(dry_target_humidity).state - 2.0f) * 10.0f));
+          }
+          // Heating/cooling are authorized only with agreeing hallway/return
+          // sensors. A room call cannot oppose the master hallway by more than
+          // the configured offset; that case becomes fan-only below.
+          if (sensors_agree && heating) {
+            const bool hallway_too_warm =
+                hallway_f > target_f + id(max_hallway_zone_offset_f).state;
+            if (hallway_too_warm) {
+              // Do not heat a cold room while the master hallway is already
+              // excessively warm; circulate air only for that zone request.
+              if (zone_call) {
+                room_call_blocked_by_hallway = true;
+              }
+            } else {
+              heat_percent = automatic_mode
+                  ? static_cast<int>(fminf(100.0f, (target_f - hallway_f) * 20.0f))
+                  : static_cast<int>(roundf(id(pid_heat_demand) * 100.0f));
+              if (zone_call) {
+                for (int i = 0; i < 4; i++) {
+                  if (!isnan(zone_temps[i]) && zone_temps[i] < target_f - room_deadband) {
+                    const int zone_request = static_cast<int>(fminf(100.0f,
+                        (target_f - room_deadband - zone_temps[i]) * 20.0f));
+                    if (zone_request > heat_percent) heat_percent = zone_request;
+                  }
+                }
+              }
+            }
+          } else if (sensors_agree && cooling) {
+            const bool hallway_too_cold =
+                hallway_f < target_f - id(max_hallway_zone_offset_f).state;
+            if (hallway_too_cold) {
+              // Do not cool a hot room while the master hallway is already
+              // excessively cold; circulate air only for that zone request.
+              if (zone_call) {
+                room_call_blocked_by_hallway = true;
+              }
+            } else {
+              cool_percent = automatic_mode
+                  ? static_cast<int>(fminf(100.0f, (hallway_f - target_f) * 20.0f))
+                  : static_cast<int>(roundf(id(pid_cool_demand) * 100.0f));
+              if (zone_call) {
+                for (int i = 0; i < 4; i++) {
+                  if (!isnan(zone_temps[i]) && zone_temps[i] > target_f + room_deadband) {
+                    const int zone_request = static_cast<int>(fminf(100.0f,
+                        (zone_temps[i] - target_f - room_deadband) * 20.0f));
+                    if (zone_request > cool_percent) cool_percent = zone_request;
+                  }
+                }
+              }
+            }
+          }
+          // Fan-only override always runs the blower. A blocked zone request
+          // also runs the blower but leaves both thermal demands at zero.
+          const bool fan_only = explicit_fan_only ||
+              ((heating || cooling) && zone_call &&
+               (!sensors_agree || room_call_blocked_by_hallway));
+          const int fan_percent = (fan_only || dehumidification_percent > 0)
+              ? static_cast<int>(roundf(id(fan_only_demand_percent).state)) : 0;
+          // ClimateTalk fan mode 0 is manual; run the blower during fan-only or
+          // dehumidification requests (humidity demand requires airflow).
+          // Refresh all three timed demands together. Zeroing inactive channels
+          // prevents a previous heat/cool/dehumidification lease from lingering.
+          id(comfortnet_id).furnace_set_fan_demand(0, fan_percent, 2);
+          id(comfortnet_id).furnace_set_demand(
+              comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent, 2);
+          id(comfortnet_id).furnace_set_demand(
+              comfortnet::CommandType::HEAT_DEMAND, heat_percent, 2);
+          id(comfortnet_id).furnace_set_demand(
+              comfortnet::CommandType::COOL_DEMAND, cool_percent, 2);
