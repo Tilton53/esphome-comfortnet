@@ -485,8 +485,8 @@ void Comfortnet::primary_loop_(uint32_t now) {
        this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) &&
       now - this->primary_last_node_list_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_node_list_at_ = now;
-    this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE, 0, 0,
-                               MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), true);
+    this->queue_primary_frame_(NodeAddress::BROADCAST, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE, 0, 0,
+                               MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), false);
   }
   if (this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED && !this->primary_address_sent_ &&
       this->primary_node_list_tx_count_ > 0 && !this->primary_waiting_response_ &&
@@ -796,7 +796,8 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
         : (this->primary_inflight_.method == SendMethod::NO_ROUTE ||
            this->primary_inflight_.method == SendMethod::NODE_TYPE) &&
               this->primary_inflight_.subnet == GOODMAN_EQUIPMENT_SUBNET;
-    const bool routed_furnace_reply = destination == GOODMAN_THERMOSTAT_ADDRESS && assigned_header &&
+    const bool routed_furnace_reply = destination == GOODMAN_THERMOSTAT_ADDRESS &&
+        (assigned_header || (source == NodeAddress::BROADCAST && subnet == GOODMAN_EQUIPMENT_SUBNET)) &&
         method == SendMethod::NODE_TYPE && source_type == NodeType::GAS_FURNACE;
     const bool matching_response = request_type != MessageType::REQUEST_TO_RECEIVE_RESPONSE &&
         message_type == this->primary_expected_response_;
