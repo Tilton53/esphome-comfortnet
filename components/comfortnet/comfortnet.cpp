@@ -50,7 +50,7 @@ static const uint32_t PRIMARY_PROBE_MS = 15000;
 static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
 static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
 static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 3000;
-static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 10000;
+static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 90000;
 static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 1000;
 static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
 static const uint8_t PRIMARY_REBIND_MIN_NODE_LISTS = 4;
@@ -480,11 +480,14 @@ void Comfortnet::primary_loop_(uint32_t now) {
              static_cast<unsigned int>(GOODMAN_EQUIPMENT_SUBNET));
   }
 
-  if ((this->primary_state_ == PrimaryControllerState::ACTIVE ||
-       this->primary_state_ == PrimaryControllerState::ADMITTING_FURNACE ||
+  if ((this->primary_state_ == PrimaryControllerState::ADMITTING_FURNACE ||
        this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) &&
       now - this->primary_last_node_list_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_node_list_at_ = now;
+    if (this->primary_state_ == PrimaryControllerState::ACTIVE) {
+      // Immediately refresh active demands after 0x14 so the 90s renewal never interrupts a heat/cool cycle
+      this->primary_last_demand_at_ = now - PRIMARY_DEMAND_INTERVAL_MS;
+    }
     this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE, 0, 0,
                                MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), true);
   }
