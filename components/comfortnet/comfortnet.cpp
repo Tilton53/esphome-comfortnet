@@ -51,6 +51,7 @@ static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
 static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
 static const uint32_t PRIMARY_DEMAND_INTERVAL_MS = 3000;
 static const uint32_t PRIMARY_STATUS_INTERVAL_MS = 5000;
+static const uint32_t PRIMARY_MINIMUM_SLOT_DELAY_MS = 100;
 static constexpr Subnet GOODMAN_PRIMARY_SUBNET = static_cast<Subnet>(0x01);
 static constexpr Subnet GOODMAN_EQUIPMENT_SUBNET = static_cast<Subnet>(0x02);
 static constexpr NodeAddress GOODMAN_PRIMARY_ADDRESS = static_cast<NodeAddress>(0xFF);
@@ -422,7 +423,7 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::ACTIVE && this->primary_furnace_discovered_ &&
       now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_r2r_at_ = now;
-    std::vector<uint8_t> r2r_payload{R2R_CODE};
+    std::vector<uint8_t> r2r_payload{0x00};  // ClimateTalk R2R request code
     this->mac_address_.write(r2r_payload);
     this->session_id_.write(r2r_payload);
     this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET,
@@ -476,7 +477,7 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
       (this->primary_tx_queue_.empty() && this->pending_messages_.empty())) {
     return;
   }
-  if (now - this->last_read_time_ < MINIMUM_SLOT_DELAY || this->available() > 0) {
+  if (now - this->last_read_time_ < PRIMARY_MINIMUM_SLOT_DELAY_MS || this->available() > 0) {
     return;
   }
   // Demand/poll transactions outrank periodic node-list/R2R refreshes, but do

@@ -24,7 +24,7 @@ substitutions:
   comfortnet_update_interval: 10s
   # Experimental subnet-primary coordinator mode. Keep off for normal use;
   # change to "true" only during isolated-bus validation.
-  comfortnet_primary_mode: "false"
+  comfortnet_primary_mode: "true"
 
 packages:
   comfortnet:
@@ -219,7 +219,7 @@ sensor:
 
 text_sensor:
   - platform: template
-    name: "Hallway/Return Sensor Check"
+    name: "Hallway-Return Sensor Check"
     id: hallway_return_sensor_check
     update_interval: 30s
     lambda: |-
@@ -274,7 +274,7 @@ number:
   # only request demand inside the hallway offset guard. Sensor mismatch makes
   # the PID input unavailable and blocks heating/cooling demand.
   - platform: template
-    name: "Maximum Hallway/Return Difference"
+    name: "Maximum Hallway-Return Difference"
     id: max_hallway_return_delta_f
     unit_of_measurement: "°F"
     min_value: 1.0
