@@ -256,6 +256,7 @@ void Comfortnet::primary_setup_(uint32_t now) {
   this->primary_discovery_sent_ = false;
   this->primary_discovery_attempts_ = 0;
   this->primary_address_sent_ = false;
+  this->primary_sent_assignment_payload_.clear();
   this->primary_waiting_response_ = false;
   this->primary_inflight_from_pending_ = false;
   this->primary_state_ = PrimaryControllerState::PROBING;
@@ -390,9 +391,8 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::PROBING &&
       now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_ &&
       !this->primary_discovery_queued_) {
-    // Use the protocol's wildcard node-type filter on every attempt. The
-    // response handler still accepts only a gas furnace.
-    constexpr auto filter = NodeType::ANY;
+    // Experimental Goodman discovery filter; still accept only a gas furnace.
+    constexpr uint8_t filter = 0x01;
     this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
                                MessageType::NODE_DISCOVERY, {static_cast<uint8_t>(filter)}, false, true);
     this->primary_discovery_queued_ = true;
@@ -450,12 +450,9 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_r2r_at_ = now;
-    std::vector<uint8_t> r2r_payload{0x00};  // ClimateTalk R2R request code
-    this->mac_address_.write(r2r_payload);
-    this->session_id_.write(r2r_payload);
+    // Poll the assigned furnace directly; identity bytes belong to the reply.
     this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET,
-                               SendMethod::NO_ROUTE, 0, 0, MessageType::REQUEST_TO_RECEIVE_RESPONSE,
-                               r2r_payload, true);
+                               SendMethod::NO_ROUTE, 0, 0, MessageType::REQUEST_TO_RECEIVE_RESPONSE, {}, true);
   }
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_demand_at_ >= PRIMARY_DEMAND_INTERVAL_MS) {
@@ -624,32 +621,26 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     ESP_LOGI(TAG, "Primary RX NODE_DISCOVERY_RESPONSE (0xF9) from 0x%02X; using furnace MAC/session for assignment",
              static_cast<unsigned int>(source));
   }
-  // The furnace can echo the assignment before switching its header to the
-  // assigned address/subnet. Accept either complete pair, not mixed headers.
+  // Accept complete unassigned, assigned, or routed header pairs. Require
+  // the exact assignment bytes written to the bus rather than re-parsing them.
   const bool unassigned_header = source == NodeAddress::BROADCAST && subnet == Subnet::BROADCAST;
   const bool assigned_header = source == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET;
-  bool valid_furnace_address_ack =
+  const bool routed_header = source == NodeAddress::COORDINATOR && subnet == GOODMAN_PRIMARY_SUBNET;
+  const bool valid_furnace_address_ack =
       message_type == MessageType::SET_ADDRESS_RESPONSE && destination == GOODMAN_PRIMARY_ADDRESS &&
       source_type == NodeType::GAS_FURNACE && this->primary_address_sent_ &&
       (this->primary_state_ == PrimaryControllerState::ASSIGNING_FURNACE ||
        this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) &&
-      (unassigned_header || assigned_header) && payload_len == 2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE + 1 &&
-      payload[ADDRESS_NODE_ID_POS] == static_cast<uint8_t>(this->primary_furnace_address_) &&
-      payload[ADDRESS_SUBNET_POS] == static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET) &&
-      payload[ADDRESS_MAC_POS + MAC_ADDRESS_SIZE + SESSION_ID_SIZE] == 0x01;
-  for (uint8_t i = 0; valid_furnace_address_ack && i < MAC_ADDRESS_SIZE; i++) {
-    valid_furnace_address_ack = payload[ADDRESS_MAC_POS + i] == this->primary_furnace_mac_.mac[i];
-  }
-  for (uint8_t i = 0; valid_furnace_address_ack && i < SESSION_ID_SIZE; i++) {
-    valid_furnace_address_ack =
-        payload[ADDRESS_MAC_POS + MAC_ADDRESS_SIZE + i] == this->primary_furnace_session_.sessionid[i];
-  }
+      (unassigned_header || assigned_header || routed_header) &&
+      payload_len == 2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE + 1 &&
+      payload_len == this->primary_sent_assignment_payload_.size() &&
+      std::memcmp(payload, this->primary_sent_assignment_payload_.data(), payload_len) == 0;
   const bool advertising = this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED;
   const bool confirming_existing = advertising && !this->primary_address_sent_ && this->primary_waiting_response_ &&
       this->primary_expected_response_ == MessageType::GET_IDENTIFICATION_RESPONSE;
   const bool valid_identification = confirming_existing && message_type == MessageType::GET_IDENTIFICATION_RESPONSE &&
-      destination == GOODMAN_PRIMARY_ADDRESS && assigned_header && source_type == NodeType::GAS_FURNACE &&
-      payload_len > 0;
+      destination == GOODMAN_PRIMARY_ADDRESS && (assigned_header || routed_header) &&
+      source_type == NodeType::GAS_FURNACE && payload_len > 0;
   if (valid_furnace_address_ack || valid_identification) {
     this->primary_waiting_response_ = false;
     this->primary_inflight_from_pending_ = false;
@@ -1824,7 +1815,9 @@ void Comfortnet::write_message_to_buffer_(std::vector<uint8_t> &buffer, NodeAddr
   buffer.push_back(packet_num);
   buffer.push_back(data_len);
   // Write packet
-  buffer.insert(buffer.end(), data, data + data_len);
+  if (data_len != 0) {
+    buffer.insert(buffer.end(), data, data + data_len);
+  }
   // Calculate CRC
   uint16_t crc = calculate_crc_(buffer.data(), PACKET_HEADER_SIZE + data_len);
   buffer.push_back((crc >> 8) & 0xFF);
@@ -1929,6 +1922,8 @@ void Comfortnet::loop() {
                    static_cast<unsigned int>(this->primary_discovery_attempts_),
                    static_cast<unsigned int>(PRIMARY_DISCOVERY_MAX_ATTEMPTS));
         } else if (this->primary_mode_ && tx_type == MessageType::SET_ADDRESS) {
+          this->primary_sent_assignment_payload_.assign(tx_message_.begin() + PACKET_HEADER_SIZE,
+                                                       tx_message_.end() - PACKET_CRC_SIZE);
           this->primary_address_sent_ = true;
           this->primary_waiting_response_ = true;
           this->primary_last_tx_at_ = now;

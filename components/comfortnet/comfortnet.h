@@ -389,6 +389,7 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   bool primary_discovery_queued_{false};
   bool primary_discovery_sent_{false};
   bool primary_address_sent_{false};
+  std::vector<uint8_t> primary_sent_assignment_payload_;
   uint8_t primary_discovery_attempts_{0};
   bool primary_waiting_response_{false};
   bool primary_inflight_from_pending_{false};
