@@ -690,7 +690,7 @@ bool Comfortnet::thermostat_set_hold_override(bool enabled) {
 bool Comfortnet::furnace_set_demand(CommandType command, int32_t demand_percent, int32_t duration_minutes) {
   if (command != CommandType::HEAT_DEMAND && command != CommandType::COOL_DEMAND &&
       command != CommandType::BACK_UP_HEAT_DEMAND && command != CommandType::DEFROST_HEAT_DEMAND &&
-      command != CommandType::AUX_HEAT_DEMAND) {
+      command != CommandType::AUX_HEAT_DEMAND && command != CommandType::DEHUMIDIFICATION_DEMAND) {
     ESP_LOGW(TAG, "Unsupported furnace demand command 0x%04X", static_cast<unsigned int>(command));
     return false;
   }
