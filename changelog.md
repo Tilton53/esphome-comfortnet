@@ -10,6 +10,13 @@ Entries are listed newest first and describe what each commit changed at the tim
 
 ### 2026-11-29
 
+- `d55131c` — Add default-off, manual-only Home Assistant PID autotune. Gate the
+  heat-only trial on commissioned fixed-open airflow and fresh furnace status,
+  publish proposed gains to Home Assistant History without changing the normal
+  PID, and log interruption and reboot recovery. Split the furnace configuration
+  into site packages and reuse templates for sensors, timers, outputs, and
+  damper placeholders while preserving entity IDs, control timing, and demand
+  behavior outside autotune.
 - `71c88e8` — Inhibit supervisory heat on missing, invalid, or stale Dallas
   supply-air readings while preserving heat derating and demand leases. Verify
   autotune abort gating and gain restoration in an isolated ESPHome 2026.11.1
