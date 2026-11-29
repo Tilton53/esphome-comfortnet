@@ -95,6 +95,7 @@ enum class PrimaryControllerState : uint8_t {
   PROBING,
   DISCOVERY_SENT,
   ASSIGNING_FURNACE,
+  ADVERTISING_UNCONFIRMED,
   ACTIVE,
   CONFLICT,
   ERROR,

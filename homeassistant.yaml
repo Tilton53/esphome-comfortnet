@@ -263,7 +263,7 @@ globals:
   - id: pid_cool_demand
     type: float
     initial_value: '0.0'
-  - id: dry_mode_was_active
+  - id: dry_demand_was_queued
     type: bool
     initial_value: 'false'
   # TemplateSelect does not expose a .state member to C++; mirror its selected
@@ -625,16 +625,16 @@ interval:
               ? static_cast<int>(roundf(id(fan_only_demand_percent).state)) : 0;
           // ClimateTalk fan mode 0 is manual; run the blower during fan-only or
           // dehumidification requests (humidity demand requires airflow).
-          // Refresh all three timed demands together. Zeroing inactive channels
-          // prevents a previous heat/cool/dehumidification lease from lingering.
+          // Refresh the fan and both thermal leases; zero inactive channels.
           id(comfortnet_id).furnace_set_fan_demand(0, fan_percent, 2);
-          // Send dehumidification while Dry is selected, and send one final
-          // zero on exit so a previous timed dehumidification lease is cleared.
-          if (dry_mode || id(dry_mode_was_active)) {
-            id(comfortnet_id).furnace_set_demand(
-                comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent, 2);
+          // MDI 0x62 is Dry, not cooling. Send zero only to clear a prior
+          // accepted nonzero request (mode exit, humidity met, or interlock).
+          if (dehumidification_percent > 0 || id(dry_demand_was_queued)) {
+            if (id(comfortnet_id).furnace_set_demand(
+                    comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent, 2)) {
+              id(dry_demand_was_queued) = dehumidification_percent > 0;
+            }
           }
-          id(dry_mode_was_active) = dry_mode;
           id(comfortnet_id).furnace_set_demand(
               comfortnet::CommandType::HEAT_DEMAND, heat_percent, 2);
           id(comfortnet_id).furnace_set_demand(
