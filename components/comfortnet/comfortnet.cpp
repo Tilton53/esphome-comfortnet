@@ -55,7 +55,7 @@ static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 1000;
 static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
 static const uint8_t PRIMARY_REBIND_MIN_NODE_LISTS = 4;
 static const uint8_t PRIMARY_REBIND_MAX_PROBES = 4;  // Initial probe plus three retries.
-static const uint32_t PRIMARY_DEMAND_INTERVAL_MS = 3000;
+static const uint32_t PRIMARY_DEMAND_INTERVAL_MS = 2000;
 static const uint32_t PRIMARY_STATUS_INTERVAL_MS = 5000;
 static const uint32_t PRIMARY_MINIMUM_SLOT_DELAY_MS = 100;
 static constexpr Subnet GOODMAN_PRIMARY_SUBNET = static_cast<Subnet>(0x01);
@@ -395,7 +395,7 @@ void Comfortnet::primary_schedule_demands_() {
   // A two-minute demand lease is refreshed every three seconds. The 0x20
   // duration byte is minutes<<4; the final byte is percent in half-percent units.
   constexpr int32_t lease_minutes = 2;
-  const uint8_t duration = static_cast<uint8_t>(lease_minutes << 4);
+  const uint8_t duration = 0xF0;  // Maximum demand hold duration so lease never expires between refreshes
   this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::HEAT_DEMAND,
                                {duration, static_cast<uint8_t>(this->primary_heat_demand_percent_ * 2)});
   this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::COOL_DEMAND,
