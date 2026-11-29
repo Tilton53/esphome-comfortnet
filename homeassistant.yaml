@@ -283,7 +283,7 @@ number:
     min_value: 1.0
     max_value: 10.0
     step: 0.5
-    initial_value: 3.0
+    initial_value: 10.0
     optimistic: true
     # Dallas return sensor is compared to the hallway HA sensor after converting
     # native Dallas °C to °F. Above this difference, thermal demand is inhibited.

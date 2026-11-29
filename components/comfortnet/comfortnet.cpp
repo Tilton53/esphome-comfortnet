@@ -47,7 +47,8 @@ static const uint16_t GOODMAN_MANUFACTURER_ID = 0x0014;
 static const uint32_t GOODMAN_MENU_POLL_INTERVAL = 5000;
 // Keep the bus passive while Wi-Fi and the ESPHome API log client connect.
 static const uint32_t PRIMARY_PROBE_MS = 15000;
-static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 600;
+static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
+static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
 static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
 static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
 static const uint32_t PRIMARY_DEMAND_INTERVAL_MS = 3000;
@@ -353,7 +354,8 @@ std::vector<uint8_t> Comfortnet::build_primary_node_list_() const {
   std::vector<uint8_t> payload(16, 0x00);
   payload[0] = static_cast<uint8_t>(GOODMAN_PRIMARY_SUBNET);
   payload[1] = static_cast<uint8_t>(GOODMAN_PRIMARY_ADDRESS);
-  if (this->primary_furnace_discovered_) {
+  if (this->primary_furnace_discovered_ || this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED ||
+      this->primary_state_ == PrimaryControllerState::ACTIVE) {
     payload[2] = static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET);
     payload[3] = static_cast<uint8_t>(this->primary_furnace_address_);
   }
@@ -388,27 +390,30 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::PROBING &&
       now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_ &&
       !this->primary_discovery_queued_) {
-    // The discovery payload's first byte is the node-type filter.
+    // Use the protocol's wildcard node-type filter on every attempt. The
+    // response handler still accepts only a gas furnace.
+    constexpr auto filter = NodeType::ANY;
     this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
-                               MessageType::NODE_DISCOVERY,
-                               {static_cast<uint8_t>(NodeType::GAS_FURNACE)}, false, true);
+                               MessageType::NODE_DISCOVERY, {static_cast<uint8_t>(filter)}, false, true);
     this->primary_discovery_queued_ = true;
     ESP_LOGW(TAG, "Experimental primary profile queued NODE_DISCOVERY: dst=0x00 src=0xFF subnet=0x00 filter=0x%02X",
-             static_cast<unsigned int>(NodeType::GAS_FURNACE));
+             static_cast<unsigned int>(filter));
   }
   if (this->primary_state_ == PrimaryControllerState::DISCOVERY_SENT && this->primary_discovery_sent_ &&
       now - this->primary_discovery_tx_at_ >= PRIMARY_DISCOVERY_TIMEOUT_MS && !this->primary_furnace_discovered_) {
-    if (this->primary_discovery_attempts_ < 3) {
-      ESP_LOGW(TAG, "Primary-mode discovery reply timeout; retrying discovery (%u/3)",
-               static_cast<unsigned int>(this->primary_discovery_attempts_ + 1));
+    if (this->primary_discovery_attempts_ < PRIMARY_DISCOVERY_MAX_ATTEMPTS) {
+      ESP_LOGW(TAG, "Primary-mode discovery reply timeout; retrying discovery (%u/%u)",
+               static_cast<unsigned int>(this->primary_discovery_attempts_ + 1),
+               static_cast<unsigned int>(PRIMARY_DISCOVERY_MAX_ATTEMPTS));
       this->primary_discovery_sent_ = false;
       this->primary_state_ = PrimaryControllerState::PROBING;
       this->primary_started_at_ = now - PRIMARY_PROBE_MS;
     } else {
-      this->primary_state_ = PrimaryControllerState::ERROR;
-      this->primary_publish_network_status_(false);
-      ESP_LOGE(TAG, "Primary-mode discovery timed out after three attempts; no furnace assignment attempted");
-      return;
+      this->primary_state_ = PrimaryControllerState::ADVERTISING_UNCONFIRMED;
+      this->primary_furnace_address_ = GOODMAN_FURNACE_ADDRESS;
+      this->primary_last_node_list_at_ = now - PRIMARY_NODE_LIST_INTERVAL_MS;
+      this->primary_last_status_at_ = now - PRIMARY_STATUS_INTERVAL_MS;
+      ESP_LOGW(TAG, "Primary discovery unanswered; advertising 0x14 and probing the existing furnace address with 0x0E");
     }
   }
 
@@ -435,7 +440,14 @@ void Comfortnet::primary_loop_(uint32_t now) {
     this->queue_primary_frame_(NodeAddress::BROADCAST, GOODMAN_PRIMARY_SUBNET, SendMethod::NO_ROUTE, 0, 0,
                                MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), false);
   }
-  if (this->primary_state_ == PrimaryControllerState::ACTIVE && this->primary_furnace_discovered_ &&
+  if (this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED && !this->primary_address_sent_ &&
+      this->primary_node_list_tx_count_ > 0 && !this->primary_waiting_response_ &&
+      this->message_queued_ == QueuedMessageType::NONE && this->primary_tx_queue_.empty() &&
+      now - this->primary_last_status_at_ >= PRIMARY_STATUS_INTERVAL_MS) {
+    this->primary_last_status_at_ = now;
+    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
+  }
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_r2r_at_ = now;
     std::vector<uint8_t> r2r_payload{0x00};  // ClimateTalk R2R request code
@@ -461,6 +473,19 @@ void Comfortnet::primary_loop_(uint32_t now) {
 
   if (this->primary_waiting_response_ && now - this->primary_last_tx_at_ >= PRIMARY_RESPONSE_TIMEOUT_MS) {
     this->primary_waiting_response_ = false;
+    if (this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED &&
+        this->primary_expected_response_ == MessageType::GET_IDENTIFICATION_RESPONSE) {
+      ESP_LOGW(TAG, "Primary 0x0E probe got no matching 0x8E; stopping unconfirmed advertisements and retrying 0x79");
+      // A node-list refresh may have been queued while waiting for 0x8E.
+      // Discard it before restarting discovery so it cannot overtake 0x79.
+      std::queue<PrimaryTxFrame>().swap(this->primary_tx_queue_);
+      this->primary_node_list_tx_count_ = 0;
+      this->primary_discovery_attempts_ = 0;
+      this->primary_discovery_sent_ = false;
+      this->primary_state_ = PrimaryControllerState::PROBING;
+      this->primary_started_at_ = now - PRIMARY_PROBE_MS;
+      return;
+    }
     if (this->primary_expected_response_ == MessageType::SET_ADDRESS_RESPONSE) {
       // Do not retransmit assignment after it went on the wire. A late ACK
       // can still confirm the proposed address while node lists are running.
@@ -561,9 +586,10 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
         this->primary_inflight_.message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE
             ? MessageType::REQUEST_TO_RECEIVE_RESPONSE
             : PACKET_RESPONSE(this->primary_inflight_.message_type);
-    // SET_ADDRESS uses an arbitration slot. Start the ACK timer at UART TX,
-    // not while the frame is still waiting for that slot.
-    this->primary_waiting_response_ = this->primary_inflight_.message_type != MessageType::SET_ADDRESS;
+    // Arm startup reply windows only after UART TX, not when staged.
+    this->primary_waiting_response_ = this->primary_inflight_.message_type != MessageType::SET_ADDRESS &&
+        !(this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED &&
+          this->primary_inflight_.message_type == MessageType::GET_IDENTIFICATION);
   }
 }
 
@@ -618,13 +644,18 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     valid_furnace_address_ack =
         payload[ADDRESS_MAC_POS + MAC_ADDRESS_SIZE + i] == this->primary_furnace_session_.sessionid[i];
   }
-  if (valid_furnace_address_ack) {
-    const bool late_ack = this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED;
+  const bool advertising = this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED;
+  const bool confirming_existing = advertising && !this->primary_address_sent_ && this->primary_waiting_response_ &&
+      this->primary_expected_response_ == MessageType::GET_IDENTIFICATION_RESPONSE;
+  const bool valid_identification = confirming_existing && message_type == MessageType::GET_IDENTIFICATION_RESPONSE &&
+      destination == GOODMAN_PRIMARY_ADDRESS && assigned_header && source_type == NodeType::GAS_FURNACE &&
+      payload_len > 0;
+  if (valid_furnace_address_ack || valid_identification) {
     this->primary_waiting_response_ = false;
     this->primary_inflight_from_pending_ = false;
     this->primary_response_attempts_ = 0;
     this->primary_state_ = PrimaryControllerState::ACTIVE;
-    if (!late_ack) {
+    if (!advertising) {
       this->primary_last_node_list_at_ = now;
       this->queue_primary_frame_(NodeAddress::BROADCAST, GOODMAN_PRIMARY_SUBNET, SendMethod::NO_ROUTE, 0, 0,
                                  MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), false);
@@ -632,17 +663,23 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     this->primary_last_r2r_at_ = now - PRIMARY_NODE_LIST_INTERVAL_MS;
     this->primary_last_demand_at_ = now - PRIMARY_DEMAND_INTERVAL_MS;
     this->primary_last_status_at_ = now - PRIMARY_STATUS_INTERVAL_MS;
-    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
+    if (!valid_identification) {
+      this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
+    } else {
+      this->node_list_[static_cast<uint8_t>(this->primary_furnace_address_)] = NodeType::GAS_FURNACE;
+      this->node_list_size_ = 2;
+    }
     this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_CONFIGURATION, {});
     this->primary_publish_network_status_(true);
-    ESP_LOGI(TAG, "Primary RX SET_ADDRESS_RESPONSE (0xFA)%s: furnace assignment confirmed; HVAC bus ready",
-             late_ack ? " (late)" : "");
+    ESP_LOGI(TAG, "Primary RX %s: furnace assignment confirmed; HVAC bus ready",
+             valid_identification ? "GET_IDENTIFICATION_RESPONSE (0x8E)" : "SET_ADDRESS_RESPONSE (0xFA)");
   } else if (message_type == MessageType::SET_ADDRESS_RESPONSE && this->primary_address_sent_ &&
              this->primary_state_ != PrimaryControllerState::ACTIVE) {
     ESP_LOGW(TAG, "Primary ignored non-matching 0xFA: src=0x%02X dst=0x%02X subnet=0x%02X len=%u",
              static_cast<unsigned int>(source), static_cast<unsigned int>(destination),
              static_cast<unsigned int>(subnet), static_cast<unsigned int>(payload_len));
-  } else if (message_type != MessageType::SET_ADDRESS_RESPONSE && this->primary_waiting_response_ &&
+  } else if (!confirming_existing && message_type != MessageType::SET_ADDRESS_RESPONSE &&
+             this->primary_waiting_response_ &&
              destination == GOODMAN_PRIMARY_ADDRESS &&
              message_type == this->primary_expected_response_) {
     this->primary_waiting_response_ = false;
@@ -1888,14 +1925,20 @@ void Comfortnet::loop() {
           this->primary_discovery_tx_at_ = now;
           this->primary_discovery_attempts_++;
           this->primary_state_ = PrimaryControllerState::DISCOVERY_SENT;
-          ESP_LOGI(TAG, "Primary UART TX NODE_DISCOVERY (0x79), attempt %u/3",
-                   static_cast<unsigned int>(this->primary_discovery_attempts_));
+          ESP_LOGI(TAG, "Primary UART TX NODE_DISCOVERY (0x79), attempt %u/%u",
+                   static_cast<unsigned int>(this->primary_discovery_attempts_),
+                   static_cast<unsigned int>(PRIMARY_DISCOVERY_MAX_ATTEMPTS));
         } else if (this->primary_mode_ && tx_type == MessageType::SET_ADDRESS) {
           this->primary_address_sent_ = true;
           this->primary_waiting_response_ = true;
           this->primary_last_tx_at_ = now;
           ESP_LOGI(TAG, "Primary UART TX SET_ADDRESS (0x7A) once; waiting %u ms for matching 0xFA",
                    static_cast<unsigned int>(PRIMARY_RESPONSE_TIMEOUT_MS));
+        } else if (this->primary_mode_ && tx_type == MessageType::GET_IDENTIFICATION &&
+                   this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) {
+          this->primary_waiting_response_ = true;
+          this->primary_last_tx_at_ = now;
+          ESP_LOGI(TAG, "Primary UART TX 0x0E probe; waiting for 0x8E from furnace address 0x01 subnet 0x02");
         } else if (this->primary_mode_ && tx_type == MessageType::SET_NETWORK_NODE_LIST) {
           if (this->primary_node_list_tx_count_++ == 0) {
             ESP_LOGI(TAG, "Primary UART TX first SET_NETWORK_NODE_LIST (0x14): furnace assignment %s",
