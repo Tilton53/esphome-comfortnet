@@ -125,10 +125,27 @@ The shared package loads these YAML files from the selected repository revision:
 | --- | --- |
 | Sensors and history | [Hallway inputs](packages/furnace_site/hallway_inputs.yaml), [duct and thermostat sensors](packages/furnace_site/duct_and_thermostat_sensors.yaml), [PID history](packages/furnace_site/pid_history.yaml), [thermal diagnostics](packages/furnace_site/thermal_diagnostics.yaml), [controller diagnostics](packages/furnace_site/controller_diagnostics.yaml) |
 | Climate and commissioning | [PID climate and outputs](packages/furnace_site/pid_climate.yaml), [manual autotune](packages/furnace_site/autotune.yaml), [commissioning controls and damper placeholders](packages/furnace_site/commissioning.yaml) |
-| Demand and schedules | [Central supervisor](packages/furnace_site/supervisor.yaml) |
+| Demand and schedules | [Central supervisor](packages/furnace_site/supervisor.yaml), [hourly fan circulation](packages/furnace_site/hourly_fan_runtime.yaml) |
 
 The supervisor remains the single ComfortNet demand writer for this thermostat
 configuration. The other packages provide inputs, controls, and diagnostics.
+
+### Hourly fan circulation
+
+In Home Assistant, set **Minimum Fan Runtime per Hour** to 0–60 minutes. The
+setting is saved on the controller; 0 (the default) disables automatic circulation.
+**Fan Runtime Last Hour** shows the measured minutes from the last complete
+hour. The hourly windows start with the first usable furnace status after boot,
+not at the top of the clock hour. Runtime comes from blower status and airflow,
+so heating, cooling, fan-only, and blower run-on all count.
+
+If the previous hour was short, the supervisor uses the existing **Fan-Only
+Demand** speed during idle time in PID or Auto Heat/Cool mode. Heating and
+cooling requests take priority and their blower runtime also pays down the
+shortfall. The controller never changes the selected mode to run circulation.
+There is no automatic top-up in Off, Dry, manual Fan Only, or during autotune.
+An hour with a gap in usable blower telemetry is reported as unknown rather than
+zero; automatic top-up requires a complete preceding hour and fresh telemetry.
 
 ## Shadow room requests
 

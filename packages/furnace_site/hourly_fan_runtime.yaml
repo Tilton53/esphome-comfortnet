@@ -1,0 +1,40 @@
+number:
+  - platform: template
+    name: "Minimum Fan Runtime per Hour"
+    id: minimum_fan_runtime_per_hour
+    entity_category: config
+    unit_of_measurement: "min"
+    icon: "mdi:fan-clock"
+    min_value: 0
+    max_value: 60
+    step: 1
+    initial_value: 0
+    restore_value: true
+    optimistic: true
+
+sensor:
+  - id: !extend furnace_fan_actual
+    on_raw_value:
+      - lambda: |-
+          // Airflow is delivered first from the same status packet. It also
+          // captures thermal blower operation when the fan-demand field is zero.
+          hourly_fan_runtime::runtime().observe(millis(), hourly_fan_runtime::blower_state(
+              x, id(furnace_airflow).get_raw_state()));
+  - platform: template
+    name: "Fan Runtime Last Hour"
+    id: fan_runtime_last_hour
+    entity_category: diagnostic
+    unit_of_measurement: "min"
+    icon: "mdi:fan-clock"
+    accuracy_decimals: 1
+    update_interval: never
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          auto &runtime = hourly_fan_runtime::runtime();
+          if (runtime.poll(millis())) {
+            id(fan_runtime_last_hour).publish_state(runtime.last_hour_valid()
+                ? runtime.last_hour_ms() / 60000.0f : NAN);
+          }

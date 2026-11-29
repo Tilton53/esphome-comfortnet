@@ -366,7 +366,12 @@ script:
 
           // Fan-only override always runs the blower. A blocked zone request
           // also runs the blower but leaves both thermal demands at zero.
-           const bool fan_only = explicit_fan_only ||
+           // Hourly circulation is lowest priority and never changes the selected mode.
+           const bool hourly_circulation = hourly_fan_runtime::runtime().needs_fan(
+               now, id(minimum_fan_runtime_per_hour).state,
+               ((override_mode == "PID" && !pid_off) || automatic_mode) && !window.pending(),
+               heat_percent, cool_percent);
+           const bool fan_only = explicit_fan_only || hourly_circulation ||
                ((heating || cooling) && zone_call &&
                 (!sensors_agree || room_call_blocked_by_hallway));
            const int fan_percent = mismatch_circulation ? 30 :
