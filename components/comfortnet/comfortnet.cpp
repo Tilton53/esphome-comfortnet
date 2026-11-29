@@ -340,7 +340,7 @@ void Comfortnet::queue_primary_routed_(NodeType target_type, MessageType message
     if (message_type == MessageType::SET_CONTROL_COMMAND) {
       // ClimateTalk 2.0 Device-Type routed demand command (Subnet 0x02, Meth 0x02, Params 0x0200)
       this->queue_primary_frame_(NodeAddress::BROADCAST, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NODE_TYPE,
-                                 static_cast<uint8_t>(NodeType::GAS_FURNACE), 0, message_type, payload, false, false,
+                                 static_cast<uint8_t>(NodeType::GAS_FURNACE), 0, message_type, payload, true, false,
                                  GOODMAN_THERMOSTAT_ADDRESS);
       return;
     }
@@ -365,10 +365,8 @@ void Comfortnet::queue_primary_command_(NodeType target_type, CommandType comman
   while (!this->primary_tx_queue_.empty()) {
     auto queued = std::move(this->primary_tx_queue_.front());
     this->primary_tx_queue_.pop();
-    const bool same_target = target_type == NodeType::GAS_FURNACE
-        ? queued.method == SendMethod::NO_ROUTE && queued.subnet == GOODMAN_EQUIPMENT_SUBNET &&
-              queued.destination == this->primary_furnace_address_
-        : queued.method == SendMethod::NODE_TYPE && queued.parameter_1 == static_cast<uint8_t>(target_type);
+    const bool same_target = queued.method == SendMethod::NODE_TYPE &&
+        queued.parameter_1 == static_cast<uint8_t>(target_type);
     const bool same_command = queued.message_type == MessageType::SET_CONTROL_COMMAND && same_target &&
         queued.payload.size() >= CMD_HEADER_SIZE && queued.payload[0] == payload[0] &&
         queued.payload[1] == payload[1];
@@ -795,12 +793,15 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     const bool direct_request = pending != nullptr
         ? pending->send_method == SendMethod::NODE_TYPE &&
               pending->send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE)
-        : this->primary_inflight_.method == SendMethod::NO_ROUTE &&
+        : (this->primary_inflight_.method == SendMethod::NO_ROUTE ||
+           this->primary_inflight_.method == SendMethod::NODE_TYPE) &&
               this->primary_inflight_.subnet == GOODMAN_EQUIPMENT_SUBNET;
+    const bool routed_furnace_reply = destination == GOODMAN_THERMOSTAT_ADDRESS && assigned_header &&
+        method == SendMethod::NODE_TYPE && source_type == NodeType::GAS_FURNACE;
     const bool matching_response = request_type != MessageType::REQUEST_TO_RECEIVE_RESPONSE &&
         message_type == this->primary_expected_response_;
     const bool matching_direct_ack = direct_request && direct_dataflow_ack && message_type == request_type;
-    if ((direct_request && !direct_furnace_reply) || (!matching_response && !matching_direct_ack)) {
+    if ((direct_request && !direct_furnace_reply && !routed_furnace_reply) || (!matching_response && !matching_direct_ack)) {
       return;
     }
     if (pending != nullptr && request_type == MessageType::GET_USER_MENU && !matching_direct_ack &&
