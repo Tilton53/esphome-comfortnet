@@ -57,7 +57,9 @@ static const uint32_t PRIMARY_MINIMUM_SLOT_DELAY_MS = 100;
 static constexpr Subnet GOODMAN_PRIMARY_SUBNET = static_cast<Subnet>(0x01);
 static constexpr Subnet GOODMAN_EQUIPMENT_SUBNET = static_cast<Subnet>(0x02);
 static constexpr NodeAddress GOODMAN_PRIMARY_ADDRESS = static_cast<NodeAddress>(0xFF);
+static constexpr NodeAddress GOODMAN_THERMOSTAT_ADDRESS = static_cast<NodeAddress>(0x01);
 static constexpr NodeAddress GOODMAN_FURNACE_ADDRESS = static_cast<NodeAddress>(0x01);
+static constexpr uint8_t GOODMAN_APPLICATION_PACKET_NUMBER = 0x20;
 
 struct UserMenuSelector {
   uint8_t menu_file;
@@ -291,7 +293,7 @@ void Comfortnet::primary_publish_network_status_(bool connected) {
 void Comfortnet::queue_primary_frame_(NodeAddress destination, Subnet subnet, SendMethod method, uint8_t parameter_1,
                                       uint8_t parameter_2, MessageType message_type,
                                       const std::vector<uint8_t> &payload, bool expects_response,
-                                      bool require_arbitration) {
+                                      bool require_arbitration, NodeAddress source) {
   if (!this->primary_started_ || this->primary_conflict_ ||
       this->primary_state_ == PrimaryControllerState::ERROR) {
     ESP_LOGW(TAG, "Primary-mode TX suppressed while controller is not in a usable state");
@@ -299,17 +301,22 @@ void Comfortnet::queue_primary_frame_(NodeAddress destination, Subnet subnet, Se
   }
   if (message_type == MessageType::SET_NETWORK_NODE_LIST ||
       message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE) {
-    // Retain only the latest periodic network snapshot/slot request if the bus
-    // or reply path is temporarily congested.
-    std::queue<PrimaryTxFrame> retained;
-    while (!this->primary_tx_queue_.empty()) {
+    // Replace the periodic frame in place so repeated timeouts cannot keep
+    // pushing the node list or R2R grant to the back of the queue.
+    const auto queued_count = this->primary_tx_queue_.size();
+    bool replaced = false;
+    for (size_t i = 0; i < queued_count; ++i) {
       auto queued = std::move(this->primary_tx_queue_.front());
       this->primary_tx_queue_.pop();
-      if (queued.message_type != message_type) {
-        retained.push(std::move(queued));
+      if (queued.message_type == message_type) {
+        if (replaced) continue;
+        queued = PrimaryTxFrame{destination, source, subnet, method, parameter_1, parameter_2, this->device_type_,
+                                message_type, payload, expects_response, require_arbitration, 0};
+        replaced = true;
       }
+      this->primary_tx_queue_.push(std::move(queued));
     }
-    this->primary_tx_queue_ = std::move(retained);
+    if (replaced) return;
   }
   if (this->primary_tx_queue_.size() >= 32) {
     ESP_LOGE(TAG, "Primary-mode transmit queue full; dropping message 0x%02X",
@@ -317,14 +324,15 @@ void Comfortnet::queue_primary_frame_(NodeAddress destination, Subnet subnet, Se
     return;
   }
   this->primary_tx_queue_.push(PrimaryTxFrame{
-      destination, GOODMAN_PRIMARY_ADDRESS, subnet, method, parameter_1, parameter_2, this->device_type_,
+      destination, source, subnet, method, parameter_1, parameter_2, this->device_type_,
       message_type, payload, expects_response, require_arbitration, 0});
 }
 
 void Comfortnet::queue_primary_routed_(NodeType target_type, MessageType message_type,
                                        const std::vector<uint8_t> &payload) {
   this->queue_primary_frame_(NodeAddress::COORDINATOR, GOODMAN_PRIMARY_SUBNET, SendMethod::NODE_TYPE,
-                             static_cast<uint8_t>(target_type), 0, message_type, payload, true);
+                             static_cast<uint8_t>(target_type), 0, message_type, payload, true, false,
+                             GOODMAN_THERMOSTAT_ADDRESS);
 }
 
 void Comfortnet::queue_primary_command_(NodeType target_type, CommandType command,
@@ -354,7 +362,7 @@ std::vector<uint8_t> Comfortnet::build_primary_node_list_() const {
   // consecutive [subnet, node-address] pairs, padded to 16 bytes.
   std::vector<uint8_t> payload(16, 0x00);
   payload[0] = static_cast<uint8_t>(GOODMAN_PRIMARY_SUBNET);
-  payload[1] = static_cast<uint8_t>(GOODMAN_PRIMARY_ADDRESS);
+  payload[1] = static_cast<uint8_t>(GOODMAN_THERMOSTAT_ADDRESS);
   if (this->primary_furnace_discovered_ || this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED ||
       this->primary_state_ == PrimaryControllerState::ACTIVE) {
     payload[2] = static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET);
@@ -450,9 +458,9 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
     this->primary_last_r2r_at_ = now;
-    // Poll the assigned furnace directly; identity bytes belong to the reply.
-    this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET,
-                               SendMethod::NO_ROUTE, 0, 0, MessageType::REQUEST_TO_RECEIVE_RESPONSE, {}, true);
+    // Route the empty R2R request from the thermostat address; identity bytes
+    // belong to the reply.
+    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::REQUEST_TO_RECEIVE_RESPONSE, {});
   }
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_demand_at_ >= PRIMARY_DEMAND_INTERVAL_MS) {
@@ -550,9 +558,9 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
              static_cast<unsigned int>(message.packet_type), command_id,
              static_cast<unsigned int>(message.send_param_1),
              static_cast<unsigned int>(this->pending_messages_.size()));
-    this->transmit_message_(NodeAddress::COORDINATOR, GOODMAN_PRIMARY_ADDRESS, GOODMAN_PRIMARY_SUBNET,
+    this->transmit_message_(NodeAddress::COORDINATOR, GOODMAN_THERMOSTAT_ADDRESS, GOODMAN_PRIMARY_SUBNET,
                             message.send_method, message.send_param_1, 0, this->device_type_, message.packet_type,
-                            PACKET_NUMBER(false, false), message.payload);
+                            GOODMAN_APPLICATION_PACKET_NUMBER, message.payload);
     this->primary_expected_response_ = PACKET_RESPONSE(message.packet_type);
     this->primary_waiting_response_ = true;
     this->primary_inflight_from_pending_ = true;
@@ -565,11 +573,15 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
   const bool is_primary_dataflow = this->primary_inflight_.message_type == MessageType::NODE_DISCOVERY ||
                                   this->primary_inflight_.message_type == MessageType::SET_ADDRESS ||
                                   this->primary_inflight_.message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE;
+  const bool is_primary_application = !is_primary_dataflow &&
+      this->primary_inflight_.source == GOODMAN_THERMOSTAT_ADDRESS;
+  const uint8_t packet_number = is_primary_application ? GOODMAN_APPLICATION_PACKET_NUMBER
+      : static_cast<uint8_t>(PACKET_NUMBER(is_primary_dataflow, version_1));
   this->transmit_message_(this->primary_inflight_.destination, this->primary_inflight_.source,
                           this->primary_inflight_.subnet, this->primary_inflight_.method,
                           this->primary_inflight_.parameter_1, this->primary_inflight_.parameter_2,
                           this->primary_inflight_.source_type, this->primary_inflight_.message_type,
-                          PACKET_NUMBER(is_primary_dataflow, version_1), this->primary_inflight_.payload,
+                          packet_number, this->primary_inflight_.payload,
                           this->primary_inflight_.require_arbitration);
   ESP_LOGI(TAG, "Primary TX queued msg=0x%02X dst=0x%02X src=0x%02X subnet=0x%02X",
            static_cast<unsigned int>(this->primary_inflight_.message_type),
@@ -639,7 +651,9 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
   const bool confirming_existing = advertising && !this->primary_address_sent_ && this->primary_waiting_response_ &&
       this->primary_expected_response_ == MessageType::GET_IDENTIFICATION_RESPONSE;
   const bool valid_identification = confirming_existing && message_type == MessageType::GET_IDENTIFICATION_RESPONSE &&
-      destination == GOODMAN_PRIMARY_ADDRESS && (assigned_header || routed_header) &&
+      destination == GOODMAN_THERMOSTAT_ADDRESS && (assigned_header || routed_header ||
+          (source == NodeAddress::COORDINATOR && subnet == GOODMAN_EQUIPMENT_SUBNET &&
+           method == SendMethod::NODE_TYPE && parameter_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE))) &&
       source_type == NodeType::GAS_FURNACE && payload_len > 0;
   if (valid_furnace_address_ack || valid_identification) {
     this->primary_waiting_response_ = false;
@@ -671,7 +685,7 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
              static_cast<unsigned int>(subnet), static_cast<unsigned int>(payload_len));
   } else if (!confirming_existing && message_type != MessageType::SET_ADDRESS_RESPONSE &&
              this->primary_waiting_response_ &&
-             destination == GOODMAN_PRIMARY_ADDRESS &&
+             destination == GOODMAN_THERMOSTAT_ADDRESS &&
              message_type == this->primary_expected_response_) {
     this->primary_waiting_response_ = false;
     this->primary_response_attempts_ = 0;
@@ -685,7 +699,7 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     }
     this->primary_inflight_from_pending_ = false;
   }
-  if (message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE && destination == GOODMAN_PRIMARY_ADDRESS &&
+  if (message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE && destination == GOODMAN_THERMOSTAT_ADDRESS &&
       payload_len > 0 && payload[ACK_POS] == R2R_ACK) {
     this->last_r2r_time_ = now;
   }
@@ -694,8 +708,6 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     this->primary_last_node_list_ack_at_ = now;
     ESP_LOGD(TAG, "Primary node-list response received from 0x%02X", static_cast<unsigned int>(source));
   }
-  (void) method;
-  (void) parameter_1;
 }
 
 void Comfortnet::set_manufacturer_id(uint16_t manufacturer_id) {

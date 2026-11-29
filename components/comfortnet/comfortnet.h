@@ -288,7 +288,8 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
                              NodeType source_type, MessageType message_type, uint32_t now);
   void queue_primary_frame_(NodeAddress destination, Subnet subnet, SendMethod method, uint8_t parameter_1,
                             uint8_t parameter_2, MessageType message_type, const std::vector<uint8_t> &payload,
-                            bool expects_response, bool require_arbitration = false);
+                            bool expects_response, bool require_arbitration = false,
+                            NodeAddress source = NodeAddress::COORDINATOR);
   void queue_primary_routed_(NodeType target_type, MessageType message_type, const std::vector<uint8_t> &payload);
   void queue_primary_command_(NodeType target_type, CommandType command, const std::vector<uint8_t> &command_data);
   void primary_schedule_demands_();
