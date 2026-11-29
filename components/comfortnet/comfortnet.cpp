@@ -571,11 +571,14 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
     return;
   }
   if (this->primary_state_ == PrimaryControllerState::ACTIVE && this->primary_r2r_due_) {
-    // The experimental Goodman grant uses literal packet byte 0x00, not
-    // PACKET_NUMBER(true, false), which sets bit 0x80 in this component.
+    std::vector<uint8_t> r2r_grant;
+    r2r_grant.reserve(1 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE);
+    r2r_grant.push_back(0x00);
+    this->primary_furnace_mac_.write(r2r_grant);
+    this->primary_furnace_session_.write(r2r_grant);
     this->transmit_message_(this->primary_furnace_address_, GOODMAN_PRIMARY_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
                             SendMethod::NO_ROUTE, 0, 0, this->device_type_, MessageType::REQUEST_TO_RECEIVE_RESPONSE,
-                            PACKET_NUMBER(true, false), std::vector<uint8_t>{});
+                            GOODMAN_APPLICATION_PACKET_NUMBER, r2r_grant);
     return;
   }
   // Pending demand/poll transactions must not overtake an assignment or
