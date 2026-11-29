@@ -1,0 +1,23 @@
+# Development entry point: use the working tree, not the published Git revision.
+# Override site settings under substitutions as in homeassistant.yaml.
+packages:
+  furnace: !include packages/furnace_site/homeassistant.yaml
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [comfortnet, comfortnet_furnace_support]
+
+# Keep the existing Home Assistant and network configuration.
+api:
+  encryption:
+    key: !secret comfortnet_furnace__encryption_key
+  reboot_timeout: 0s
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password

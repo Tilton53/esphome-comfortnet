@@ -1,0 +1,97 @@
+# Shared Home Assistant furnace configuration. Device settings can override these defaults.
+substitutions:
+  name: "furnace"
+  friendly_name: "furnance"
+  device_description: "furnance"
+  logger_level: "INFO"
+  tx_pin: GPIO19
+  rx_pin: GPIO18
+  platform: esp32
+  board: esp32dev
+  variant: esp32
+  framework: esp-idf
+  # This ESPHome node acts as the thermostat/controller, not a gateway.
+  device_type: "0x01"
+  ct_version: "2"
+  comfortnet_update_interval: 10s
+  # Experimental subnet-primary coordinator mode. Keep off for normal use;
+  # change to "true" only during isolated-bus validation.
+  comfortnet_primary_mode: "true"
+  # Local review only: fixed-open duct paths, no other command source, confirmed lease behavior.
+  pid_autotune_fixed_open_heat_commissioned: "false"
+  comfortnet_allow_manual_furnace_commands: "false"
+  one_wire_pin: GPIO21
+  return_probe_address: "0xe6000000db84dc28"
+  after_cleaner_probe_address: "0xcf000000d8375128"
+  supply_probe_address: "0x65000000dc2fbb28"
+  room_1_entity: sensor.room_1_temperature
+  room_2_entity: sensor.room_2_temperature
+  room_3_entity: sensor.room_3_temperature
+  room_4_entity: sensor.room_4_temperature
+  hallway_temperature_entity: sensor.home_current_temperature
+  hallway_humidity_entity: sensor.home_humidity
+  thermal_max_supervisor_gap_ms: "30000"  # Observation only; nominal ticks are 15s.
+
+  # Single source for the PID configuration and its Home Assistant history sensors.
+  # Temperature values here are in Celsius; deadband thresholds are differences.
+  pid_visual_min_temperature: "10"
+  pid_visual_max_temperature: "32"
+  pid_visual_temperature_step: "0.5"
+  pid_kp: "0.4"
+  pid_ki: "0.00015"  # Helps the integral climb past furnace min-fire faster.
+  pid_kd: "0.0"
+  pid_output_averaging_samples: "5"
+  pid_deadband_threshold_high: "0.1"
+  pid_deadband_threshold_low: "-0.05"
+  pid_deadband_kp_multiplier: "0.0"  # Prevents proportional bounce near setpoint.
+  pid_deadband_ki_multiplier: "0.5"  # Slows integral accumulation inside the deadband.
+  pid_deadband_kd_multiplier: "0.0"
+
+packages:
+  comfortnet_base: !include ../../comfortnet_base.yaml
+  comfortnet_furnace: !include ../../comfortnet_furnace.yaml
+  room_1: !include
+    file: ../room_shadow.yaml
+    vars: {room_id: zone_1, room_name: "Room 1", room_entity: "${room_1_entity}"}
+  room_2: !include
+    file: ../room_shadow.yaml
+    vars: {room_id: zone_2, room_name: "Room 2", room_entity: "${room_2_entity}"}
+  room_3: !include
+    file: ../room_shadow.yaml
+    vars: {room_id: zone_3, room_name: "Room 3", room_entity: "${room_3_entity}"}
+  room_4: !include
+    file: ../room_shadow.yaml
+    vars: {room_id: zone_4, room_name: "Room 4", room_entity: "${room_4_entity}"}
+  # Append site sensors after the base, furnace, and room lists in this order.
+  controller_diagnostics: !include controller_diagnostics.yaml
+  pid_history: !include pid_history.yaml
+  hallway_inputs: !include hallway_inputs.yaml
+  duct_and_thermostat_sensors: !include duct_and_thermostat_sensors.yaml
+  thermal_diagnostics: !include thermal_diagnostics.yaml
+  site_hardware:
+    external_components: []
+    one_wire:
+      - platform: gpio
+        pin: ${one_wire_pin}
+        id: bus_21
+    debug:
+      update_interval: 60s
+  # Reserve the original component order for ESPHome code generation; the
+  # packages below append the definitions and keep their internal list order.
+  site_control_order:
+    select: []
+    switch: []
+    output: []
+    climate: []
+    interval: []
+  autotune: !include autotune.yaml
+  supervisor: !include supervisor.yaml
+  pid_climate: !include pid_climate.yaml
+  commissioning: !include commissioning.yaml
+
+esphome:
+  min_version: 2026.11.1
+  includes:
+    - <tuple>
+
+comfortnet_furnace_support:
