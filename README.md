@@ -83,6 +83,44 @@ Demand commands accept 0–100 percent and a 1–15 minute refresh duration. Fan
 
 The `ComfortNet Queued Messages` diagnostic sensor reports the pending request queue depth. It includes a request that has been transmitted but is still awaiting its protocol response; it does not include scheduled polls that have not yet entered the pending queue.
 
+## Shadow room requests
+
+The [Home Assistant example](homeassistant.yaml) instantiates the [room package](packages/room_shadow.yaml)
+four times. Each instance has a unique `room_id` and `room_name`. Set `room_entity` to a numeric Home
+Assistant temperature entity whose delivered value is in **°F**. Optional include variables are:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `room_offset_f` | `0.0` | Signed °F difference added to the central target. Positive means a warmer room target in either mode. |
+| `room_deadband_f` | `1.0` | Nonnegative °F difference on either side of the room target. The default matches the initial legacy deadband but does not follow live changes to that control. |
+| `room_delivery_timeout_ms` | `900000` | Positive delivery timeout in milliseconds (15 minutes by default). |
+
+Each room's existing raw import still feeds legacy arbitration unchanged. The read-only Shadow Request
+and Shadow Status entities update on the 15-second supervisor pass, after legacy decisions and commands.
+Compare the `room_shadow` log lines with the preceding `hvac_supervisor` line, which shows the legacy
+room winner and final command percentages. Shadow Request is a hypothetical, hallway-gated room
+contribution in the current central heating or cooling direction (20 percentage points per °F beyond
+the deadband, truncated and capped at 100%). It is **not** a final command: it does not model the
+post-arbitration limits, request fan circulation, or move dampers. There is no live-enable control.
+
+Freshness is measured from the last finite delivery to that room on the ESPHome monotonic clock.
+Home Assistant may replay a cached value on reconnect: that counts as a delivery, not proof of
+measurement age. Even an unchanged reading expires if no updates are delivered before the timeout.
+A missing, invalid or expired delivery yields zero shadow request. ESPHome API connectivity may include
+clients other than Home Assistant, so a connection alone never qualifies a room. Any observed API client
+disconnect clears all shadow samples conservatively, including when another client stays connected.
+Reconnect alone cannot restore them; each room needs its own new valid delivery. If an outage is not yet
+visible to the API server, the delivery timeout still applies.
+
+### Damper commissioning prerequisite
+
+The damper switches are software placeholders only, with no wiring or hardware verification. Keep them
+unwired until a qualified HVAC professional verifies that the actual actuators fail open on loss of power
+or control. Before authorizing any closures, qualified HVAC commissioning must verify minimum equipment
+airflow and total external static pressure against manufacturer limits at the worst authorized damper
+combination and across the applicable operating stages. One open room or an unverified CFM reading
+alone does not establish airflow safety.
+
 ## Contributing to ESPHome ComfortNet
 
 Contributions to the ESPHome-comfortnet are welcome and encouraged! If you're looking to help out and need inspiration, please check out [the list of open issues](https://github.com/esphome-comfortnet/esphome-comfortnet/issues).

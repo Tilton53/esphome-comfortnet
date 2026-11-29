@@ -1,0 +1,59 @@
+# Required vars: room_id, room_name, room_entity. Source readings are in °F.
+defaults:
+  room_offset_f: 0.0
+  room_deadband_f: 1.0
+  room_delivery_timeout_ms: 900000
+
+globals:
+  - id: ${room_id}_shadow_delivery
+    # ESPHome emits globals before local headers; match room_shadow::Delivery.
+    type: "std::tuple<float, uint64_t, uint8_t>"
+    restore_value: false
+
+api:
+  on_client_disconnected:
+    # The API does not identify HA here. Conservatively discard shadow samples
+    # on any disconnect; a new delivery is required even with clients still connected.
+    - lambda: room_shadow::invalidate(id(${room_id}_shadow_delivery));
+
+sensor:
+  # Keep the original unfiltered import and ID for legacy arbitration.
+  - platform: homeassistant
+    id: ${room_id}_temperature_f
+    entity_id: ${room_entity}
+    internal: true
+    on_raw_value:
+      - lambda: room_shadow::receive(id(${room_id}_shadow_delivery), x, esphome::millis_64());
+  - platform: template
+    id: ${room_id}_shadow_request
+    name: "${room_name} Shadow Request"
+    entity_category: diagnostic
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: ${room_id}_shadow_status
+    name: "${room_name} Shadow Status"
+    entity_category: diagnostic
+    update_interval: never
+
+script:
+  - id: ${room_id}_shadow_observe
+    parameters:
+      direction: int
+      central_target_f: float
+      sensors_agree: bool
+      hallway_guard_blocked: bool
+    then:
+      - lambda: |-
+          static_assert((${room_delivery_timeout_ms}) > 0, "Room delivery timeout must be positive (ms)");
+          static_assert((${room_deadband_f}) >= 0, "Room deadband must be nonnegative (°F)");
+          const auto result = room_shadow::evaluate(id(${room_id}_shadow_delivery),
+              esphome::millis_64(), api::global_api_server->is_connected(), ${room_delivery_timeout_ms},
+              direction, central_target_f, ${room_offset_f}, ${room_deadband_f},
+              sensors_agree, hallway_guard_blocked);
+          id(${room_id}_shadow_request).publish_state(result.percent);
+          id(${room_id}_shadow_status).publish_state(result.status);
+          ESP_LOGI("room_shadow", "room=${room_id} status=%s request_pct=%d", result.status, result.percent);

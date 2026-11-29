@@ -52,6 +52,23 @@ packages:
       - comfortnet_furnace.yaml
     ref: main
     refresh: always
+  room_1: !include
+    file: packages/room_shadow.yaml
+    vars: {room_id: zone_1, room_name: "Room 1", room_entity: sensor.room_1_temperature}
+  room_2: !include
+    file: packages/room_shadow.yaml
+    vars: {room_id: zone_2, room_name: "Room 2", room_entity: sensor.room_2_temperature}
+  room_3: !include
+    file: packages/room_shadow.yaml
+    vars: {room_id: zone_3, room_name: "Room 3", room_entity: sensor.room_3_temperature}
+  room_4: !include
+    file: packages/room_shadow.yaml
+    vars: {room_id: zone_4, room_name: "Room 4", room_entity: sensor.room_4_temperature}
+
+esphome:
+  includes:
+    - <tuple>
+    - packages/room_shadow.h
 
 # Keep the existing Home Assistant and network configuration.
 api:
@@ -263,28 +280,6 @@ sensor:
     update_interval: 15s
     on_value:
       - script.execute: check_thermal_observation_inputs
-
-  # Four initial room slots. Replace sensor.room_N_temperature with real HA
-  # entity IDs (reported in °F). Unavailable rooms are ignored and stay open.
-  # To add a fifth room, add its HA sensor, a damper switch, and include its ID
-  # in the zone_temps/close_zone selection logic below; increase the maximum-
-  # dampened-rooms number limit at the same time.
-  - platform: homeassistant
-    id: zone_1_temperature_f
-    entity_id: sensor.room_1_temperature
-    internal: true
-  - platform: homeassistant
-    id: zone_2_temperature_f
-    entity_id: sensor.room_2_temperature
-    internal: true
-  - platform: homeassistant
-    id: zone_3_temperature_f
-    entity_id: sensor.room_3_temperature
-    internal: true
-  - platform: homeassistant
-    id: zone_4_temperature_f
-    entity_id: sensor.room_4_temperature
-    internal: true
 
   - platform: template
     name: "Hallway Temperature (Thermostat)"
@@ -517,7 +512,7 @@ number:
     step: 1
     initial_value: 1
     optimistic: true
-    # Static-pressure safeguard: logic also limits closure so at least one room
+    # Logic-only closure cap: logic also limits closure so at least one room
     # with a valid sensor remains open. Start low and verify system airflow.
   - platform: template
     name: "Fan-Only Demand"
@@ -574,10 +569,8 @@ select:
           id(furnace_override_mode) = x;
           ESP_LOGI("furnace_mode", "Operating override: %s", x.c_str());
 switch:
-  # Logic-only placeholders: replace each template switch with an actual relay
-  # output after choosing a 24 V damper driver and assigning safe ESP32 pins.
-  # ON means damper open; OFF means damper closed. Never connect a damper
-  # directly to an ESP32 GPIO.
+  # Logic-only placeholders, not wired outputs. ON represents open and OFF
+  # represents closed. See README commissioning prerequisites before wiring.
   - platform: template
     name: "Room 1 Damper (logic placeholder)"
     id: zone_1_damper
@@ -780,9 +773,8 @@ interval:
           bool close_zone[4] = {false, false, false, false};
           int max_closed = static_cast<int>(roundf(id(maximum_dampened_rooms).state));
           if (max_closed < 0) max_closed = 0;
-          // Never close more than configured, and always leave at least one
-          // sensor-valid room path open to reduce the risk of excess static
-          // pressure when only a few room sensors are available.
+          // Cap placeholder closures and leave at least one sensor-valid room
+          // marked open. This is not proof of sufficient airflow or safe static pressure.
           const int safe_limit = valid_zones > 0 ? valid_zones - 1 : 0;
           if (max_closed > safe_limit) max_closed = safe_limit;
           for (int i = 0; i < candidate_count && i < max_closed; i++) {
@@ -800,6 +792,7 @@ interval:
           int heat_percent = 0;
           int cool_percent = 0;
           bool room_call_blocked_by_hallway = false;
+          bool shadow_hallway_guard_blocked = false;
           int dehumidification_percent = 0;
           const float humidity = id(buffered_hallway_humidity).state;
           int max_zone_req = 0;
@@ -821,6 +814,7 @@ interval:
             const bool hallway_too_warm =
                 hallway_f > target_f + id(max_hallway_zone_offset_f).state;
             if (hallway_too_warm) {
+              shadow_hallway_guard_blocked = true;
               room_status = zone_call ? "blocked_hallway" : "not_evaluated_hallway";
               if (zone_call) {
                 room_call_blocked_by_hallway = true;
@@ -848,6 +842,7 @@ interval:
             const bool hallway_too_cold =
                 hallway_f < target_f - id(max_hallway_zone_offset_f).state;
             if (hallway_too_cold) {
+              shadow_hallway_guard_blocked = true;
               room_status = zone_call ? "blocked_hallway" : "not_evaluated_hallway";
               // Do not cool a hot room while the master hallway is already
               // excessively cold; circulate air only for that zone request.
@@ -992,6 +987,15 @@ interval:
             id(furnace_climate).action = actual_action;
             id(furnace_climate).publish_state();
           }
+
+          // Observe only, after all legacy commands and telemetry. Capture the
+          // hallway guard even if no legacy room called on this pass.
+          const int direction = heating ? room_shadow::HEAT :
+              (cooling ? room_shadow::COOL : room_shadow::NONE);
+          id(zone_1_shadow_observe).execute(direction, target_f, sensors_agree, shadow_hallway_guard_blocked);
+          id(zone_2_shadow_observe).execute(direction, target_f, sensors_agree, shadow_hallway_guard_blocked);
+          id(zone_3_shadow_observe).execute(direction, target_f, sensors_agree, shadow_hallway_guard_blocked);
+          id(zone_4_shadow_observe).execute(direction, target_f, sensors_agree, shadow_hallway_guard_blocked);
 
 script:
   # Also run from sensor deliveries/expiry so an invalid period between
