@@ -598,13 +598,16 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     ESP_LOGI(TAG, "Primary RX NODE_DISCOVERY_RESPONSE (0xF9) from 0x%02X; using furnace MAC/session for assignment",
              static_cast<unsigned int>(source));
   }
+  // The furnace can echo the assignment before switching its header to the
+  // assigned address/subnet. Accept either complete pair, not mixed headers.
+  const bool unassigned_header = source == NodeAddress::BROADCAST && subnet == Subnet::BROADCAST;
+  const bool assigned_header = source == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET;
   bool valid_furnace_address_ack =
       message_type == MessageType::SET_ADDRESS_RESPONSE && destination == GOODMAN_PRIMARY_ADDRESS &&
-      this->primary_address_sent_ &&
+      source_type == NodeType::GAS_FURNACE && this->primary_address_sent_ &&
       (this->primary_state_ == PrimaryControllerState::ASSIGNING_FURNACE ||
        this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED) &&
-      source == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET &&
-      payload_len >= 2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE + 1 &&
+      (unassigned_header || assigned_header) && payload_len == 2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE + 1 &&
       payload[ADDRESS_NODE_ID_POS] == static_cast<uint8_t>(this->primary_furnace_address_) &&
       payload[ADDRESS_SUBNET_POS] == static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET) &&
       payload[ADDRESS_MAC_POS + MAC_ADDRESS_SIZE + SESSION_ID_SIZE] == 0x01;
