@@ -10,6 +10,11 @@ Entries are listed newest first and describe what each commit changed at the tim
 
 ### 2026-11-29
 
+- `71c88e8` — Inhibit supervisory heat on missing, invalid, or stale Dallas
+  supply-air readings while preserving heat derating and demand leases. Verify
+  autotune abort gating and gain restoration in an isolated ESPHome 2026.11.1
+  harness; leave live autotune disabled.
+- `63d889c` — Document ComfortNet primary thermostat and coordinator mode.
 - `c7aaa20` — Add four configurable shadow room requests with per-room delivery
   freshness and supervisor comparison logs. Leave legacy commands and unwired
   damper placeholders unchanged, and document damper commissioning prerequisites.
