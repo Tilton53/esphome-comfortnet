@@ -10,6 +10,9 @@ Entries are listed newest first and describe what each commit changed at the tim
 
 ### 2026-11-29
 
+- `c7aaa20` — Add four configurable shadow room requests with per-room delivery
+  freshness and supervisor comparison logs. Leave legacy commands and unwired
+  damper placeholders unchanged, and document damper commissioning prerequisites.
 - `e2b2c6c` — Refresh the imported hallway temperature entity on reconnect and
   renew each 15-minute temperature or humidity buffer only on a valid source
   delivery. Home Assistant can replay a stored reading, so the timeout tracks
