@@ -2,7 +2,8 @@
 substitutions:
   comfortnet_repo:
     url: https://github.com/Tilton53/esphome-comfortnet.git
-    ref: main  # After first publication, use a full published commit SHA.
+    # Keep YAML and external components on the same published revision.
+    ref: "main"
   # Override shared defaults here as needed (see the README for all site keys).
   # name: furnace
   # tx_pin: GPIO19
@@ -16,6 +17,7 @@ packages:
     url: ${comfortnet_repo.url}
     ref: ${comfortnet_repo.ref}
     files: [packages/furnace_site/homeassistant.yaml]
+    refresh: 0s
 
 external_components:
   - source:
@@ -23,6 +25,7 @@ external_components:
       url: ${comfortnet_repo.url}
       ref: ${comfortnet_repo.ref}
     components: [comfortnet, comfortnet_furnace_support]
+    refresh: 0s
 
 # Keep the existing Home Assistant and network configuration.
 api:

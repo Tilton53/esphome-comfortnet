@@ -85,8 +85,7 @@ The `ComfortNet Queued Messages` diagnostic sensor reports the pending request q
 
 ## Home Assistant furnace configuration
 
-Once this change is published on `Tilton53/esphome-comfortnet`'s `main` branch,
-copy only [`homeassistant.yaml`](homeassistant.yaml) into your ESPHome device
+Copy only [`homeassistant.yaml`](homeassistant.yaml) into your ESPHome device
 directory (next to your existing `secrets.yaml`). Use ESPHome **2026.11.1** or
 later; the workflow was tested with 2026.11.1. No repository checkout, package
 YAML, or C++ headers are needed in the device directory.
@@ -106,10 +105,12 @@ YAML, or C++ headers are needed in the device directory.
    retain the original example's settings, including its experimental primary
    mode. Review `comfortnet_primary_mode` for your installation; don't enable
    primary mode on a shared bus with another coordinator.
-3. In your device YAML, change `comfortnet_repo.ref` from `main` to the full
-   SHA of the published commit you validated. Both the YAML package and C++
-   components read this same setting. `main` bootstraps the first publication
-   but is mutable, and ESPHome refreshes the two Git caches independently.
+3. Keep the published commit SHA in [`comfortnet_repo.ref`](homeassistant.yaml:6)
+   or replace it with another full SHA after validating that revision. Both the
+   YAML package and C++ components use this setting. To track a branch such as
+   `main`, keep both refresh intervals at `0s` so ESPHome checks both sources
+   on each run. The fetches are independent, so use a full SHA if both sources
+   must always come from the same revision.
 4. Run `esphome config homeassistant.yaml` and `esphome compile homeassistant.yaml`
    (or validate and build in ESPHome Device Builder) before considering an install.
 

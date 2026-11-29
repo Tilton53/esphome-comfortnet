@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No pending changes.
+- Pin the example Home Assistant device to a complete Git revision so separate
+  ESPHome package and component caches cannot mix revisions of the main branch.
+- Refresh both ESPHome Git sources on each run when tracking a branch.
 
 ## Commit history
 
