@@ -2,15 +2,55 @@
 substitutions:
   comfortnet_repo:
     url: https://github.com/Tilton53/esphome-comfortnet.git
-    # Keep YAML and external components on the same published revision.
+    # Use a branch for updates or a full commit SHA for reproducible builds.
     ref: "main"
-  # Override shared defaults here as needed (see the README for all site keys).
+
+  # Optional site overrides: uncomment the lines you need and replace the
+  # examples. Commented settings inherit defaults from the shared package.
+
+  # Main controller: keep the existing node name when replacing firmware.
   # name: furnace
+  # friendly_name: "Furnace"
+  # logger_level: "INFO"
+
+  # Main thermostat sensors: use Home Assistant entity IDs, not display names.
+  # Temperature sources must report °F and humidity must report %.
+  # hallway_temperature_entity: sensor.home_current_temperature
+  # hallway_humidity_entity: sensor.home_humidity
+
+  # Room sources: map each of the four slots to its actual HA temperature
+  # entity (°F). Uncomment only the slots you want to remap. These change the
+  # input to the existing room logic and the read-only shadow diagnostics;
+  # they do not enable physical dampers or give each room its own thermostat.
+  # room_1_entity: sensor.living_room_temperature
+  # room_2_entity: sensor.primary_bedroom_temperature
+  # room_3_entity: sensor.office_temperature
+  # room_4_entity: sensor.basement_temperature
+
+  # Wiring: match your RS-485 and Dallas one-wire connections. Keep probe
+  # addresses quoted; replace the examples with your probes' actual addresses.
   # tx_pin: GPIO19
   # rx_pin: GPIO18
   # one_wire_pin: GPIO21
-  # hallway_temperature_entity: sensor.home_current_temperature
-  # room_1_entity: sensor.room_1_temperature
+  # return_probe_address: "0xe6000000db84dc28"
+  # after_cleaner_probe_address: "0xcf000000d8375128"
+  # supply_probe_address: "0x65000000dc2fbb28"
+
+  # ComfortNet: explicitly disable experimental primary mode when an existing
+  # coordinator owns the bus. Leave manual demand and autotune gated unless
+  # you have reviewed the relevant commissioning requirements in the README.
+  # comfortnet_primary_mode: "false"
+  # comfortnet_allow_manual_furnace_commands: "false"
+  # pid_autotune_fixed_open_heat_commissioned: "false"
+
+  # Main PID: examples use the shared defaults. Temperature steps and
+  # deadband thresholds here are in °C, regardless of the °F room inputs.
+  # pid_visual_temperature_step: "0.5"
+  # pid_kp: "0.4"
+  # pid_ki: "0.00015"
+  # pid_kd: "0.0"
+  # pid_deadband_threshold_low: "-0.05"
+  # pid_deadband_threshold_high: "0.1"
 
 packages:
   furnace:
