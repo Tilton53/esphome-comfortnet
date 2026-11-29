@@ -25,6 +25,9 @@ substitutions:
   # Experimental subnet-primary coordinator mode. Keep off for normal use;
   # change to "true" only during isolated-bus validation.
   comfortnet_primary_mode: "true"
+  hallway_temperature_entity: sensor.home_current_temperature
+  hallway_humidity_entity: sensor.home_humidity
+  thermal_max_supervisor_gap_ms: "30000"  # Observation only; nominal ticks are 15s.
 
   # Single source for the PID configuration and its Home Assistant history sensors.
   # Temperature values here are in Celsius; deadband thresholds are differences.
@@ -56,18 +59,18 @@ api:
     key: !secret comfortnet_furnace__encryption_key
   on_client_connected:
     - lambda: id(home_assistant_api_connected) = true;
-    # Home Assistant sensor imports can remain NAN until their source entity
-    # publishes an update. After the API client is ready, request fresh values
-    # for the two hallway sources used by the control loop.
+    # Ask HA to update the sources, but only valid deliveries renew a buffer.
+    # HA may replay a stored state; delivery time is not measurement time.
+    # An unchanged source without valid deliveries can expire while connected.
     - delay: 2s
     - homeassistant.action:
         action: homeassistant.update_entity
         data:
-          entity_id: sensor.home_temperature
+          entity_id: ${hallway_temperature_entity}
     - homeassistant.action:
         action: homeassistant.update_entity
         data:
-          entity_id: sensor.home_humidity
+          entity_id: ${hallway_humidity_entity}
   on_client_disconnected:
     - lambda: id(home_assistant_api_connected) = false;
   reboot_timeout: 0s
@@ -88,6 +91,11 @@ debug:
   update_interval: 60s
 
 sensor:
+  - id: !extend furnace_airflow
+    on_value:
+      - lambda: |-
+          ESP_LOGI("furnace_airflow", "reported_airflow_cfm=%.0f", x);
+
   - platform: debug
     free:
       name: "Furnace Controller Free Heap"
@@ -167,35 +175,39 @@ sensor:
   - platform: homeassistant
     id: hallway_temperature_f
     name: "Hallway Temperature Source (Home Assistant)"
-    entity_id: sensor.home_current_temperature
+    entity_id: ${hallway_temperature_entity}
     unit_of_measurement: "°F"
     accuracy_decimals: 1
     on_value:
       then:
         - if:
             condition:
-              lambda: 'return !std::isnan(x);'
+              lambda: 'return std::isfinite(x);'
             then:
               - lambda: |-
                   ESP_LOGI("hvac_sensor", "HA hallway temperature received: %.1f F", x);
+                  ++id(thermal_temperature_deliveries);
               - sensor.template.publish:
                   id: buffered_hallway_temperature_f
                   state: !lambda 'return x;'
               - script.execute: temp_expiration_timer
             else:
               - lambda: |-
-                  ESP_LOGW("hvac_sensor", "HA hallway temperature lost (NAN). Holding last value.");
+                  ESP_LOGW("hvac_sensor", "Invalid HA hallway temperature; holding buffer without renewal.");
+              - script.execute: check_thermal_observation_inputs
 
   - platform: template
     id: buffered_hallway_temperature_f
     name: "Hallway Temperature (Buffered)"
     unit_of_measurement: "°F"
     accuracy_decimals: 1
+    on_value:
+      - script.execute: check_thermal_observation_inputs
 
   # --- HUMIDITY ---
   - platform: homeassistant
     id: hallway_humidity
-    entity_id: sensor.home_humidity
+    entity_id: ${hallway_humidity_entity}
     internal: true
     unit_of_measurement: "%"
     accuracy_decimals: 1
@@ -203,7 +215,7 @@ sensor:
       then:
         - if:
             condition:
-              lambda: 'return !std::isnan(x);'
+              lambda: 'return std::isfinite(x) && x >= 0.0f && x <= 100.0f;'
             then:
               - lambda: |-
                   ESP_LOGI("hvac_sensor", "HA hallway humidity received: %.1f%%", x);
@@ -213,13 +225,16 @@ sensor:
               - script.execute: humidity_expiration_timer
             else:
               - lambda: |-
-                  ESP_LOGW("hvac_sensor", "HA hallway humidity lost (NAN). Holding last value.");
+                  ESP_LOGW("hvac_sensor", "Invalid HA hallway humidity; holding buffer without renewal.");
+              - script.execute: check_thermal_observation_inputs
 
   - platform: template
     id: buffered_hallway_humidity
     internal: true
     unit_of_measurement: "%"
     accuracy_decimals: 1
+    on_value:
+      - script.execute: check_thermal_observation_inputs
 
 
   - platform: dallas_temp
@@ -232,6 +247,7 @@ sensor:
       then:
         - lambda: |-
             ESP_LOGI("hvac_sensor", "Dallas return temperature received: %.2f C", x);
+        - script.execute: check_thermal_observation_inputs
 
   - platform: dallas_temp
     one_wire_id: bus_21
@@ -245,6 +261,8 @@ sensor:
     id: dallas_supply_temp
     name: "supply_temp"
     update_interval: 15s
+    on_value:
+      - script.execute: check_thermal_observation_inputs
 
   # Four initial room slots. Replace sensor.room_N_temperature with real HA
   # entity IDs (reported in °F). Unavailable rooms are ignored and stay open.
@@ -330,6 +348,7 @@ sensor:
       }
       return id(dallas_supply_temp).state - id(dallas_return_temp).state;
 
+  # Commanded-state observation, not actual equipment runtime or gain learning.
   - platform: template
     name: "Building Thermal Rate"
     id: building_thermal_rate
@@ -337,32 +356,49 @@ sensor:
     accuracy_decimals: 2
     update_interval: 15min
     lambda: |-
-      const float hallway_f = id(buffered_hallway_temperature_f).state;
-      const float return_c = id(dallas_return_temp).state;
-      if (isnan(hallway_f) || isnan(return_c)) {
-        return NAN;
-      }
-      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
-      if (fabsf(hallway_f - return_f) > id(max_hallway_return_delta_f).state) return NAN;
+      id(check_thermal_observation_inputs).execute();
       const float current_f = id(buffered_hallway_temperature_f).state;
       const uint32_t now_ms = millis();
-      if (!id(thermal_sample_initialized)) {
+      constexpr uint32_t max_gap_ms = ${thermal_max_supervisor_gap_ms};
+      const uint8_t mode = id(thermal_command_class);
+      const bool can_sample = id(thermal_inputs_healthy) && mode != 0 &&
+          now_ms - id(thermal_last_supervisor_ms) <= max_gap_ms;
+      const uint32_t elapsed_ms = now_ms - id(thermal_sample_time_ms);
+      const bool had_sample = id(thermal_sample_initialized);
+      const uint32_t deliveries = id(thermal_temperature_deliveries);
+      float rate = NAN;
+      const char *status = "unknown_no_baseline";
+      if (!can_sample) {
+        status = id(thermal_supervisor_seen) ? "excluded_current_state_or_gap" : "unknown_no_supervisor";
+      } else if (had_sample) {
+        if (id(thermal_window_interrupted) || elapsed_ms == 0 || elapsed_ms > 900000u + max_gap_ms) {
+          status = "excluded_interrupted_window";
+        } else if (deliveries == id(thermal_sample_deliveries)) {
+          status = "excluded_no_temperature_delivery";
+        } else {
+          rate = (current_f - id(thermal_sample_temperature_f)) * 3600000.0f / elapsed_ms;
+          status = mode == 1 ? "heat_only" : (mode == 2 ? "cool_only" : "idle");
+        }
+      }
+      // Whether or not the old window passed, only a healthy endpoint can seed the next one.
+      id(thermal_sample_initialized) = can_sample;
+      if (can_sample) {
         id(thermal_sample_temperature_f) = current_f;
         id(thermal_sample_time_ms) = now_ms;
-        id(thermal_sample_initialized) = true;
-        return NAN;
+        id(thermal_sample_deliveries) = deliveries;
       }
-      const uint32_t elapsed_ms = now_ms - id(thermal_sample_time_ms);
-      if (elapsed_ms > 0) {
-        id(building_thermal_rate_value) =
-            (current_f - id(thermal_sample_temperature_f)) * 3600000.0f / elapsed_ms;
-      }
-      id(thermal_sample_temperature_f) = current_f;
-      id(thermal_sample_time_ms) = now_ms;
-      id(thermal_sample_initialized) = true;
-      return id(building_thermal_rate_value);
+      id(thermal_window_interrupted) = false;
+      id(building_thermal_rate_window).publish_state(status);
+      ESP_LOGI("thermal_window", "commanded_window=%s elapsed_ms=%lu rate_f_per_h=%.2f",
+               status, static_cast<unsigned long>(had_sample ? elapsed_ms : 0), rate);
+      return rate;
 
 text_sensor:
+  - platform: template
+    name: "Building Thermal Rate Commanded Window"
+    id: building_thermal_rate_window
+    update_interval: never
+
   - platform: template
     name: "Hallway-Return Sensor Check"
     id: hallway_return_sensor_check
@@ -399,9 +435,27 @@ globals:
   - id: thermal_sample_time_ms
     type: uint32_t
     initial_value: '0'
-  - id: building_thermal_rate_value
-    type: float
-    initial_value: '0.0'
+  - id: thermal_inputs_healthy
+    type: bool
+    initial_value: 'false'
+  - id: thermal_window_interrupted
+    type: bool
+    initial_value: 'false'
+  - id: thermal_command_class  # 0 = excluded/unknown, 1 = heat-only, 2 = cool-only, 3 = idle.
+    type: uint8_t
+    initial_value: '0'
+  - id: thermal_supervisor_seen
+    type: bool
+    initial_value: 'false'
+  - id: thermal_last_supervisor_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: thermal_temperature_deliveries
+    type: uint32_t
+    initial_value: '0'
+  - id: thermal_sample_deliveries
+    type: uint32_t
+    initial_value: '0'
   - id: pid_heat_demand
     type: float
     initial_value: '0.0'
@@ -430,6 +484,8 @@ number:
     step: 0.5
     initial_value: 5
     optimistic: true
+    on_value:
+      - script.execute: check_thermal_observation_inputs
     # Dallas return sensor is compared to the hallway HA sensor after converting
     # native Dallas °C to °F. Above this difference, thermal demand is inhibited.
   - platform: template
@@ -492,6 +548,8 @@ number:
     step: 0.5
     initial_value: 60.0
     optimistic: true
+    on_value:
+      - script.execute: check_thermal_observation_inputs
     # Soft-throttles heat demand starting 3 °C below this target and cuts heat
     # to 0% if supply_temp reaches this ceiling.
 
@@ -647,10 +705,6 @@ interval:
   - interval: 15sec
     then:
       - lambda: |-
-          if (id(home_assistant_api_connected)) {
-            if (!isnan(id(hallway_temperature_f).state)) id(temp_expiration_timer).execute();
-            if (!isnan(id(hallway_humidity).state)) id(humidity_expiration_timer).execute();
-          }
           // The HA room sensor reports °F while the Dallas return probe reports
           // native ESPHome °C. Compare in °F using the adjustable mismatch limit.
           const float hallway_f = id(buffered_hallway_temperature_f).state;
@@ -748,7 +802,13 @@ interval:
           bool room_call_blocked_by_hallway = false;
           int dehumidification_percent = 0;
           const float humidity = id(buffered_hallway_humidity).state;
-          std::string heat_source = "None";
+          int max_zone_req = 0;
+          int winning_zone = 0;  // No eligible room; otherwise 1-based.
+          const char *room_status = "not_evaluated_mode";
+          if (heating || cooling) {
+            room_status = sensors_agree ? "evaluated" :
+                (zone_call ? "blocked_sensors" : "not_evaluated_sensors");
+          }
 
           if (dry_mode && sensors_agree && !isnan(humidity) &&
               humidity >= 0.0f && humidity <= 100.0f &&
@@ -761,44 +821,34 @@ interval:
             const bool hallway_too_warm =
                 hallway_f > target_f + id(max_hallway_zone_offset_f).state;
             if (hallway_too_warm) {
+              room_status = zone_call ? "blocked_hallway" : "not_evaluated_hallway";
               if (zone_call) {
                 room_call_blocked_by_hallway = true;
-                heat_source = "Blocked (Hallway Too Warm)";
               }
             } else {
               const int pid_pct = static_cast<int>(roundf(id(pid_heat_demand) * 100.0f));
               heat_percent = automatic_mode
                   ? static_cast<int>(fminf(100.0f, (target_f - hallway_f) * 20.0f))
                   : pid_pct;
-              heat_source = automatic_mode ? "Auto Proportional" : "Hallway PID";
-
-              int max_zone_req = 0;
-              int winning_zone = -1;
               if (zone_call) {
                 for (int i = 0; i < 4; i++) {
                   if (!isnan(zone_temps[i]) && zone_temps[i] < target_f - room_deadband) {
                     const int zone_request = static_cast<int>(fminf(100.0f,
                         (target_f - room_deadband - zone_temps[i]) * 20.0f));
-                    if (zone_request > max_zone_req) {
+                    if (winning_zone == 0 || zone_request > max_zone_req) {
                       max_zone_req = zone_request;
                       winning_zone = i + 1;
                     }
-                    if (zone_request > heat_percent) {
-                      heat_percent = zone_request;
-                      char buf[24];
-                      snprintf(buf, sizeof(buf), "Zone %d", i + 1);
-                      heat_source = buf;
-                    }
+                    if (zone_request > heat_percent) heat_percent = zone_request;
                   }
                 }
               }
-              ESP_LOGI("zone_ctrl", "Heat: %d%% [Winner: %s] | Hallway PID: %d%% | Max Zone Req: %d%% (Zone %d) | Target: %.1f F, Hallway: %.1f F",
-                       heat_percent, heat_source.c_str(), pid_pct, max_zone_req, winning_zone, target_f, hallway_f);
             }
           } else if (sensors_agree && cooling) {
             const bool hallway_too_cold =
                 hallway_f < target_f - id(max_hallway_zone_offset_f).state;
             if (hallway_too_cold) {
+              room_status = zone_call ? "blocked_hallway" : "not_evaluated_hallway";
               // Do not cool a hot room while the master hallway is already
               // excessively cold; circulate air only for that zone request.
               if (zone_call) {
@@ -813,6 +863,10 @@ interval:
                   if (!isnan(zone_temps[i]) && zone_temps[i] > target_f + room_deadband) {
                     const int zone_request = static_cast<int>(fminf(100.0f,
                         (zone_temps[i] - target_f - room_deadband) * 20.0f));
+                    if (winning_zone == 0 || zone_request > max_zone_req) {
+                      max_zone_req = zone_request;
+                      winning_zone = i + 1;
+                    }
                     if (zone_request > cool_percent) cool_percent = zone_request;
                   }
                 }
@@ -856,13 +910,17 @@ interval:
            // dehumidification requests (humidity demand requires airflow).
            // Refresh the fan and both thermal leases; zero inactive channels.
            constexpr int demand_window_minutes = 2;
-           id(comfortnet_id).furnace_set_fan_demand(0, fan_percent, demand_window_minutes);
+           const bool fan_accepted =
+               id(comfortnet_id).furnace_set_fan_demand(0, fan_percent, demand_window_minutes);
           // MDI 0x62 is Dry, not cooling. Send zero only to clear a prior
           // accepted nonzero request (mode exit, humidity met, or interlock).
-          if (dehumidification_percent > 0 || id(dry_demand_was_queued)) {
-             if (id(comfortnet_id).furnace_set_demand(
-                     comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent,
-                     demand_window_minutes)) {
+          const bool send_dry = dehumidification_percent > 0 || id(dry_demand_was_queued);
+          bool dry_accepted = false;
+          if (send_dry) {
+            dry_accepted = id(comfortnet_id).furnace_set_demand(
+                comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent,
+                demand_window_minutes);
+            if (dry_accepted) {
               id(dry_demand_was_queued) = dehumidification_percent > 0;
             }
           }
@@ -884,10 +942,39 @@ interval:
               heat_percent = throttled;
             }
            }
-           id(comfortnet_id).furnace_set_demand(
+           const bool heat_accepted = id(comfortnet_id).furnace_set_demand(
                comfortnet::CommandType::HEAT_DEMAND, heat_percent, demand_window_minutes);
-           id(comfortnet_id).furnace_set_demand(
+           const bool cool_accepted = id(comfortnet_id).furnace_set_demand(
                comfortnet::CommandType::COOL_DEMAND, cool_percent, demand_window_minutes);
+           // Local queue/cache acceptance, never a furnace acknowledgment.
+           const bool commands_accepted = fan_accepted && heat_accepted && cool_accepted &&
+               (!send_dry || dry_accepted);
+           ESP_LOGI("hvac_supervisor",
+                    "direction=%s pid_heat_pct=%.1f pid_cool_pct=%.1f room_status=%s room_id=%d room_pct=%d "
+                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d",
+                    heating ? "heat" : (cooling ? "cool" : "none"),
+                    id(pid_heat_demand) * 100.0f, id(pid_cool_demand) * 100.0f,
+                    room_status, winning_zone, max_zone_req, heat_percent, cool_percent,
+                    fan_percent, dehumidification_percent, send_dry, commands_accepted);
+           // Use the final vector, not climate action. Exclude companion overrides,
+           // even if an override happens to request all zeros on this pass.
+           id(check_thermal_observation_inputs).execute();
+           uint8_t observed_class = 0;
+           if (id(thermal_inputs_healthy) && commands_accepted && override_mode == "PID" &&
+               (heating || cooling) && std::isfinite(target_f) &&
+               !room_call_blocked_by_hallway && fan_percent == 0 && dehumidification_percent == 0) {
+             if (heat_percent > 0 && cool_percent == 0) observed_class = 1;
+             else if (cool_percent > 0 && heat_percent == 0) observed_class = 2;
+             else if (heat_percent == 0 && cool_percent == 0) observed_class = 3;
+           }
+           const uint32_t observed_ms = millis();
+           if (observed_class != id(thermal_command_class) ||
+               observed_ms - id(thermal_last_supervisor_ms) > ${thermal_max_supervisor_gap_ms}u) {
+             id(thermal_window_interrupted) = true;
+           }
+           id(thermal_command_class) = observed_class;
+           id(thermal_last_supervisor_ms) = observed_ms;
+           id(thermal_supervisor_seen) = true;
            // Sync Home Assistant climate action with actual commanded demand.
            climate::ClimateAction actual_action = climate::CLIMATE_ACTION_IDLE;
 
@@ -906,13 +993,35 @@ interval:
             id(furnace_climate).publish_state();
           }
 
-# --- EXPIRATION TIMERS ---
 script:
+  # Also run from sensor deliveries/expiry so an invalid period between
+  # supervisor passes still breaks the observation window, not control.
+  - id: check_thermal_observation_inputs
+    then:
+      - lambda: |-
+          const float hallway_f = id(buffered_hallway_temperature_f).state;
+          const float humidity = id(buffered_hallway_humidity).state;
+          const float raw_humidity = id(hallway_humidity).state;
+          const float return_f = id(dallas_return_temp).state * (9.0f / 5.0f) + 32.0f;
+          const float max_delta_f = id(max_hallway_return_delta_f).state;
+          const float supply_c = id(dallas_supply_temp).state;
+          const float max_supply_c = id(max_supply_temp_c).state;
+          id(thermal_inputs_healthy) = std::isfinite(id(hallway_temperature_f).state) &&
+              std::isfinite(hallway_f) && std::isfinite(humidity) &&
+              std::isfinite(raw_humidity) && raw_humidity >= 0.0f && raw_humidity <= 100.0f &&
+              std::isfinite(return_f) && std::isfinite(max_delta_f) &&
+              fabsf(hallway_f - return_f) <= max_delta_f &&
+              std::isfinite(supply_c) && std::isfinite(max_supply_c) && supply_c < max_supply_c;
+          if (!id(thermal_inputs_healthy)) {
+            id(thermal_window_interrupted) = true;
+            id(thermal_command_class) = 0;
+          }
 
+  # Buffer expiry is based solely on the last valid delivery of each HA source.
   - id: temp_expiration_timer
     mode: restart
     then:
-      - delay: 15min # <-- Adjust X minutes for temperature here
+      - delay: 15min
       - lambda: |-
           ESP_LOGE("hvac_sensor", "Temperature buffer expired! Setting to NAN.");
       - sensor.template.publish:
@@ -922,7 +1031,7 @@ script:
   - id: humidity_expiration_timer
     mode: restart
     then:
-      - delay: 15min # <-- Adjust X minutes for humidity here
+      - delay: 15min
       - lambda: |-
           ESP_LOGE("hvac_sensor", "Humidity buffer expired! Setting to NAN.");
       - sensor.template.publish:

@@ -2,10 +2,24 @@
 
 ## Unreleased
 
+- Import hallway temperature from `sensor.home_current_temperature` and refresh
+  that same source on reconnect. Renew each 15-minute temperature or humidity
+  buffer only on a valid delivery from its source, not from a cached value or
+  an open API connection. Home Assistant can replay a stored reading, so the
+  timeout measures delivery freshness, not the age of the measurement.
+- Log hallway PID demand, the strongest room request, and final HVAC requests
+  after limits. Log furnace-reported airflow separately. Label Building Thermal
+  Rate samples by stable commanded heating, cooling, or idle windows for passive
+  comparison without changing PID gains. Commands do not confirm equipment runtime.
 - Expose 12 furnace PID and thermostat settings as read-only ESPHome sensors
   so Home Assistant History can track the configuration across test flashes.
   Use the test configuration's Ki of 0.00015, deadband thresholds of −0.05 °C
   and +0.1 °C, and deadband Ki multiplier of 0.5.
+- Buffer hallway temperature and humidity and add setpoint and supply-air
+  limits to HVAC demand. Lower the default allowed hallway-to-return-air
+  temperature difference from 10 °F to 5 °F.
+- Adjust ComfortNet primary polling and response timings, and stop periodic
+  node-list updates once the furnace is active.
 
 ## Commit history
 
@@ -13,6 +27,9 @@ Entries are listed newest first and describe what each commit changed at the tim
 
 ### 2026-11-29
 
+- `60f1a40` — Switch the hallway temperature import to `sensor.home_current_temperature`.
+- `60af09b` — Expose PID settings for Home Assistant history and update the test configuration's integral gain and deadband settings.
+- `3ab4750` — Backfill the changelog with earlier ComfortNet changes.
 - `6b7154b` — Lower the default hallway-to-return-air temperature difference allowed before heating or cooling is inhibited from 10 °F to 5 °F.
 - `5d815de` — Buffer hallway temperature and humidity for up to 15 minutes; add setpoint and supply-air temperature limits to HVAC demand control.
 - `093bc57` — Increase the primary node-list interval to 90 seconds and stop periodic node-list updates once the furnace is active.
