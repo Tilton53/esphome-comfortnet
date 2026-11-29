@@ -167,7 +167,7 @@ sensor:
   - platform: homeassistant
     id: hallway_temperature_f
     name: "Hallway Temperature Source (Home Assistant)"
-    entity_id: sensor.home_temperature
+    entity_id: sensor.home_current_temperature
     unit_of_measurement: "°F"
     accuracy_decimals: 1
     on_value:
