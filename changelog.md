@@ -2,9 +2,7 @@
 
 ## Unreleased
 
-- Pin the example Home Assistant device to a complete Git revision so separate
-  ESPHome package and component caches cannot mix revisions of the main branch.
-- Refresh both ESPHome Git sources on each run when tracking a branch.
+No pending changes.
 
 ## Commit history
 
@@ -12,6 +10,11 @@ Entries are listed newest first and describe what each commit changed at the tim
 
 ### 2026-11-29
 
+- `865d639` — Report manual PID autotune start blockers and retry progress to
+  a Home Assistant diagnostic text sensor. Retry temporary readiness failures
+  every 30 seconds for up to five minutes without changing trial interlocks.
+- `c4369f9` — Expand the commented Home Assistant site configuration examples.
+- `5fbf89f` — Refresh both ESPHome Git sources on each run when tracking a branch.
 - `7c3ead3` — Complete single-file furnace deployment by adding the shared Git
   package, C++ support component, and working-tree development entry point.
 - `e3f1c26` — Switch the Home Assistant device configuration to fetch shared
