@@ -41,7 +41,7 @@ substitutions:
   # you have reviewed the relevant commissioning requirements in the README.
   # comfortnet_primary_mode: "false"
   # comfortnet_allow_manual_furnace_commands: "false"
-  # pid_autotune_fixed_open_heat_commissioned: "false"
+  pid_autotune_fixed_open_heat_commissioned: "true"
 
   # Main PID: examples use the shared defaults. Temperature steps and
   # deadband thresholds here are in °C, regardless of the °F room inputs.
