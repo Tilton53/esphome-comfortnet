@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-No pending changes.
+- Deploy the Home Assistant furnace with one device YAML plus local secrets.
+  Fetch the shared configuration and C++ components from the same configurable
+  Git revision, and retain a working-tree entry point for development.
 
 ## Commit history
 

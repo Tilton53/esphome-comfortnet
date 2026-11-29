@@ -1,4 +1,4 @@
-#include "../packages/room_shadow.h"
+#include "../components/comfortnet_furnace_support/room_shadow.h"
 
 #include <cassert>
 #include <cstring>

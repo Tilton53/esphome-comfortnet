@@ -85,9 +85,40 @@ The `ComfortNet Queued Messages` diagnostic sensor reports the pending request q
 
 ## Home Assistant furnace configuration
 
-Start with [`homeassistant.yaml`](homeassistant.yaml) for site settings: device
-identity, network setup, sensor entities, pins, and probe addresses. It loads
-the following local packages; keep their paths relative to the entry point.
+Once this change is published on `Tilton53/esphome-comfortnet`'s `main` branch,
+copy only [`homeassistant.yaml`](homeassistant.yaml) into your ESPHome device
+directory (next to your existing `secrets.yaml`). Use ESPHome **2026.11.1** or
+later; the workflow was tested with 2026.11.1. No repository checkout, package
+YAML, or C++ headers are needed in the device directory.
+
+1. Keep `wifi_ssid`, `wifi_password`, and
+   `comfortnet_furnace__encryption_key` in the device directory's
+   `secrets.yaml`. Reuse the existing API key for an existing device. Do not
+   commit this file or put real credentials in the device YAML.
+2. Set site substitutions in your copy of the device YAML. Use the existing
+   node name (`name`) when migrating. Override `tx_pin`, `rx_pin`, `one_wire_pin`,
+   and the quoted hexadecimal `return_probe_address`,
+   `after_cleaner_probe_address`, and `supply_probe_address` to match the site.
+   Set `hallway_temperature_entity`, `hallway_humidity_entity`, and
+   `room_1_entity` through `room_4_entity` for your Home Assistant sources.
+   `pid_kp`, `pid_ki`, and `pid_kd` are optional gain overrides; they also drive
+   the matching read-only History sensors. The [shared package defaults](packages/furnace_site/homeassistant.yaml)
+   retain the original example's settings, including its experimental primary
+   mode. Review `comfortnet_primary_mode` for your installation; don't enable
+   primary mode on a shared bus with another coordinator.
+3. In your device YAML, change `comfortnet_repo.ref` from `main` to the full
+   SHA of the published commit you validated. Both the YAML package and C++
+   components read this same setting. `main` bootstraps the first publication
+   but is mutable, and ESPHome refreshes the two Git caches independently.
+4. Run `esphome config homeassistant.yaml` and `esphome compile homeassistant.yaml`
+   (or validate and build in ESPHome Device Builder) before considering an install.
+
+For working-tree development, use [`homeassistant-local.yaml`](homeassistant-local.yaml)
+from the repository root with a local `secrets.yaml`. It loads the same shared
+configuration and components without fetching them from Git. Both entry points
+are for the same default device; use only one in an ESPHome device directory.
+
+The shared package loads these YAML files from the selected repository revision:
 
 | Area | Packages |
 | --- | --- |

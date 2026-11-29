@@ -18,9 +18,11 @@ def main():
     with TemporaryDirectory(prefix="autotune-host-") as tmp:
         root = Path(tmp)
         (root / "tests").mkdir()
-        (root / "packages").mkdir()
+        support = Path("components/comfortnet_furnace_support")
+        (root / support).mkdir(parents=True)
         for rel in (
-            "tests/autotune_host.yaml", "tests/autotune_host.h", "packages/supply_heat_guard.h", "packages/manual_autotune.h"
+            "tests/autotune_host.yaml", "tests/autotune_host.h",
+            support / "supply_heat_guard.h", support / "manual_autotune.h",
         ):
             shutil.copyfile(tests.parent / rel, root / rel)
         env = {

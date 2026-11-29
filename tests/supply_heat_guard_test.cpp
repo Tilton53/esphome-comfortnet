@@ -1,4 +1,4 @@
-#include "../packages/supply_heat_guard.h"
+#include "../components/comfortnet_furnace_support/supply_heat_guard.h"
 
 #include <cassert>
 #include <cstdio>

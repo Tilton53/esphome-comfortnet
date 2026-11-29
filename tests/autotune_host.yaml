@@ -3,8 +3,8 @@ esphome:
   name: autotune-host
   min_version: 2026.11.1
   includes:
-    - ../packages/supply_heat_guard.h
-    - ../packages/manual_autotune.h
+    - ../components/comfortnet_furnace_support/supply_heat_guard.h
+    - ../components/comfortnet_furnace_support/manual_autotune.h
     - autotune_host.h
   on_boot:
     priority: -100

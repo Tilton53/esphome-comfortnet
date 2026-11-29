@@ -1,106 +1,28 @@
-# ESPHome ComfortNet furnace interface
-# Replaces the former pool-heater UART bridge and packet handling.
-# ComfortNet bus: RS-485 transceiver connected to GPIO17 (TX) / GPIO16 (RX).
-
+# Copy this file to the ESPHome device directory; keep credentials in secrets.yaml.
 substitutions:
-  name: "furnace"
-  friendly_name: "furnance"
-  device_description: "furnance"
-  logger_level: "INFO"
-  tx_pin: GPIO19
-  rx_pin: GPIO18
-  platform: esp32
-  board: esp32dev
-  variant: esp32
-  framework: esp-idf
-  # This ESPHome node acts as the thermostat/controller, not a gateway.
-  device_type: "0x01"
-  ct_version: "2"
-  comfortnet_update_interval: 10s
-  # Experimental subnet-primary coordinator mode. Keep off for normal use;
-  # change to "true" only during isolated-bus validation.
-  comfortnet_primary_mode: "true"
-  # Local review only: fixed-open duct paths, no other command source, confirmed lease behavior.
-  pid_autotune_fixed_open_heat_commissioned: "false"
-  comfortnet_allow_manual_furnace_commands: "false"
-  hallway_temperature_entity: sensor.home_current_temperature
-  hallway_humidity_entity: sensor.home_humidity
-  thermal_max_supervisor_gap_ms: "30000"  # Observation only; nominal ticks are 15s.
-
-  # Single source for the PID configuration and its Home Assistant history sensors.
-  # Temperature values here are in Celsius; deadband thresholds are differences.
-  pid_visual_min_temperature: "10"
-  pid_visual_max_temperature: "32"
-  pid_visual_temperature_step: "0.5"
-  pid_kp: "0.4"
-  pid_ki: "0.00015"  # Helps the integral climb past furnace min-fire faster.
-  pid_kd: "0.0"
-  pid_output_averaging_samples: "5"
-  pid_deadband_threshold_high: "0.1"
-  pid_deadband_threshold_low: "-0.05"
-  pid_deadband_kp_multiplier: "0.0"  # Prevents proportional bounce near setpoint.
-  pid_deadband_ki_multiplier: "0.5"  # Slows integral accumulation inside the deadband.
-  pid_deadband_kd_multiplier: "0.0"
+  comfortnet_repo:
+    url: https://github.com/Tilton53/esphome-comfortnet.git
+    ref: main  # After first publication, use a full published commit SHA.
+  # Override shared defaults here as needed (see the README for all site keys).
+  # name: furnace
+  # tx_pin: GPIO19
+  # rx_pin: GPIO18
+  # one_wire_pin: GPIO21
+  # hallway_temperature_entity: sensor.home_current_temperature
+  # room_1_entity: sensor.room_1_temperature
 
 packages:
-  comfortnet_base: !include comfortnet_base.yaml
-  comfortnet_furnace: !include comfortnet_furnace.yaml
-  room_1: !include
-    file: packages/room_shadow.yaml
-    vars: {room_id: zone_1, room_name: "Room 1", room_entity: sensor.room_1_temperature}
-  room_2: !include
-    file: packages/room_shadow.yaml
-    vars: {room_id: zone_2, room_name: "Room 2", room_entity: sensor.room_2_temperature}
-  room_3: !include
-    file: packages/room_shadow.yaml
-    vars: {room_id: zone_3, room_name: "Room 3", room_entity: sensor.room_3_temperature}
-  room_4: !include
-    file: packages/room_shadow.yaml
-    vars: {room_id: zone_4, room_name: "Room 4", room_entity: sensor.room_4_temperature}
-  # Append site sensors after the base, furnace, and room lists in this order.
-  controller_diagnostics: !include packages/furnace_site/controller_diagnostics.yaml
-  pid_history: !include packages/furnace_site/pid_history.yaml
-  hallway_inputs: !include packages/furnace_site/hallway_inputs.yaml
-  duct_and_thermostat_sensors: !include
-    file: packages/furnace_site/duct_and_thermostat_sensors.yaml
-    vars:
-      return_probe_address: 0xe6000000db84dc28
-      after_cleaner_probe_address: 0xcf000000d8375128
-      supply_probe_address: 0x65000000dc2fbb28
-  thermal_diagnostics: !include packages/furnace_site/thermal_diagnostics.yaml
-  site_hardware:
-    external_components:
-      - source:
-          type: local
-          path: components
-        components: [comfortnet]
-    one_wire:
-      - platform: gpio
-        pin: GPIO21
-        id: bus_21
-    debug:
-      update_interval: 60s
-  # Reserve the original component order for ESPHome code generation; the
-  # packages below append the definitions and keep their internal list order.
-  site_control_order:
-    select: []
-    switch: []
-    output: []
-    climate: []
-    interval: []
-  autotune: !include packages/furnace_site/autotune.yaml
-  supervisor: !include packages/furnace_site/supervisor.yaml
-  pid_climate: !include packages/furnace_site/pid_climate.yaml
-  commissioning: !include packages/furnace_site/commissioning.yaml
+  furnace:
+    url: ${comfortnet_repo.url}
+    ref: ${comfortnet_repo.ref}
+    files: [packages/furnace_site/homeassistant.yaml]
 
-esphome:
-  min_version: 2026.11.1
-  includes:
-    - <tuple>
-    - packages/room_shadow.h
-    - packages/supply_heat_guard.h
-    - packages/manual_autotune.h
-    - packages/furnace_site/climate_action.h
+external_components:
+  - source:
+      type: git
+      url: ${comfortnet_repo.url}
+      ref: ${comfortnet_repo.ref}
+    components: [comfortnet, comfortnet_furnace_support]
 
 # Keep the existing Home Assistant and network configuration.
 api:
