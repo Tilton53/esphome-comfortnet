@@ -257,6 +257,7 @@ void Comfortnet::primary_setup_(uint32_t now) {
   this->subnet_ = GOODMAN_PRIMARY_SUBNET;
   this->primary_started_ = true;
   this->primary_conflict_ = false;
+  this->primary_furnace_status_.valid = false;
   this->primary_furnace_discovered_ = false;
   this->primary_discovery_queued_ = false;
   this->primary_discovery_sent_ = false;
@@ -397,10 +398,9 @@ void Comfortnet::primary_schedule_demands_() {
   static int32_t last_sent_fan_pct = -1;
   static int32_t last_sent_fan_mode = -1;
 
-  // Use maximum hold duration (0xF0) so the demand lease never expires between
-  // refreshes. Only transmit inactive channels once when transitioning to 0%
+  // Only transmit inactive channels once when transitioning to 0%
   // so a 0% Cool Demand frame does not clear an active Heat Demand on Goodman boards.
-  const uint8_t duration = 0x20;
+  const uint8_t duration = this->trial_demand_guard_ ? 0x10 : 0x20;
 
   if (this->primary_heat_demand_percent_ > 0 || this->primary_cool_demand_percent_ == 0) {
     this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::HEAT_DEMAND,
@@ -646,6 +646,14 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
 
   this->primary_inflight_ = std::move(this->primary_tx_queue_.front());
   this->primary_tx_queue_.pop();
+  // A queued relay command or retry must not outlive a changed request.
+  const auto &frame = this->primary_inflight_;
+  if (this->trial_demand_guard_ && frame.message_type == MessageType::SET_CONTROL_COMMAND &&
+      frame.parameter_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE) && frame.payload.size() >= 4 &&
+      frame.payload[0] == static_cast<uint8_t>(CommandType::HEAT_DEMAND) && frame.payload[1] == 0 &&
+      frame.payload[3] != this->primary_heat_demand_percent_ * 2) {
+    return;
+  }
   this->transmit_message_(this->primary_inflight_.destination, this->primary_inflight_.source,
                           this->primary_inflight_.subnet, this->primary_inflight_.method,
                           this->primary_inflight_.parameter_1, this->primary_inflight_.parameter_2,
@@ -723,6 +731,35 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
       this->primary_expected_response_ == MessageType::GET_IDENTIFICATION_RESPONSE;
   const bool direct_furnace_reply = destination == GOODMAN_THERMOSTAT_ADDRESS && assigned_header &&
       method == SendMethod::NO_ROUTE && source_type == NodeType::GAS_FURNACE;
+  if (this->primary_active() && direct_furnace_reply && message_type == MessageType::GET_STATUS_RESPONSE) {
+    auto &status = this->primary_furnace_status_;
+    ++status.sequence;
+    status.at = now;
+    status.valid = false;
+    const uint8_t *board = nullptr;
+    // Consume the whole MDI payload; reject truncation and ambiguous duplicate DBID 0.
+    for (size_t i = 0; i < payload_len;) {
+      if (payload_len - i < 2) return;
+      const auto tag = payload[i++];
+      const auto len = payload[i++];
+      if (len > payload_len - i) return;
+      if (tag == 0) {
+        if (board != nullptr || len != 22) return;
+        board = payload + i;
+      }
+      i += len;
+    }
+    if (board != nullptr && board[2] <= 200 && board[15] <= 200 && board[16] <= 200) {
+      status.valid = true;
+      status.fault = board[0] != 0 || board[1] != 0;
+      // Manual fan demand (not automatic blower operation), plus other calls.
+      status.competing = board[3] || board[5] || board[8] || board[9] || board[10] || board[11] ||
+                         board[12] || board[16] || board[20] || board[21];
+      status.heat_requested = board[2];
+      status.heat_actual = board[15];
+      status.cool_actual = board[16];
+    }
+  }
   // A direct dataflow ACK carries one ACK byte, then MAC and session ID.
   // It acknowledges the request; it is not the application's response data.
   const bool dataflow_envelope = PACKET_IS_DATAFLOW(packet_number) &&

@@ -1,0 +1,14 @@
+# Extend the furnace package sensor in place; do not add a second airflow sensor.
+sensor:
+  - id: !extend furnace_airflow
+    on_value:
+      - lambda: |-
+          ESP_LOGI("furnace_airflow", "reported_airflow_cfm=%.0f", x);
+
+  - platform: debug
+    free:
+      name: "Furnace Controller Free Heap"
+    block:
+      name: "Furnace Controller Max Free Block"
+    loop_time:
+      name: "Furnace Controller Loop Time"

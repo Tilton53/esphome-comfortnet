@@ -1,0 +1,8 @@
+platform: template
+id: ${output_id}
+type: float
+write_action:
+  - lambda: |-
+      id(${demand_id}) = state;
+      if (id(${demand_id}) < 0.0f) id(${demand_id}) = 0.0f;
+      if (id(${demand_id}) > 1.0f) id(${demand_id}) = 1.0f;

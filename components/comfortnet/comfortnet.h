@@ -159,6 +159,16 @@ struct DBIDDatagram {
       : dbid_tag(dbid_tag), db_len(db_len), data(data) {};
 };
 
+// Single coherent board sample, not the requested/cached demand vector.
+struct FurnaceStatus {
+  uint32_t sequence{0};
+  uint32_t at{0};
+  bool valid{false};
+  bool fault{true};
+  bool competing{true};
+  uint8_t heat_actual{0}, cool_actual{0}, heat_requested{0};
+};
+
 class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
  public:
   void setup() override;
@@ -168,6 +178,9 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   void set_device_type(uint8_t type) { device_type_ = static_cast<NodeType>(type); }
   void set_ct_version(uint8_t version) { ct_version_ = version; }
   void set_primary_mode(bool enabled) { primary_mode_ = enabled; }
+  bool primary_active() const { return primary_state_ == PrimaryControllerState::ACTIVE && !primary_conflict_; }
+  const FurnaceStatus &primary_furnace_status() const { return primary_furnace_status_; }
+  void set_trial_demand_guard(bool enabled) { trial_demand_guard_ = enabled; }
   void set_flow_control_pin(esphome::GPIOPin *flow_control_pin) { this->flow_control_pin_ = flow_control_pin; }
   void set_manufacturer_id(uint16_t manufacturer_id);
   void reconnect();
@@ -385,6 +398,8 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   MacAddress mac_address_;
   uint8_t ct_version_{2};  // Numerical value representing the desired CT version (either 1 or 2)
   bool primary_mode_{false};  // Experimental Goodman primary-controller profile; disabled by default
+  FurnaceStatus primary_furnace_status_{};
+  bool trial_demand_guard_{false};
   bool primary_started_{false};
   bool primary_conflict_{false};
   bool primary_furnace_discovered_{false};

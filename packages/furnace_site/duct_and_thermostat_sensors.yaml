@@ -1,0 +1,64 @@
+sensor:
+  - platform: dallas_temp
+    one_wire_id: bus_21
+    address: ${return_probe_address}
+    id: dallas_return_temp
+    name: "return_temp"
+    update_interval: 15s
+    on_value:
+      then:
+        - lambda: |-
+            id(trial_return_valid) = std::isfinite(x);
+            id(trial_return_at) = millis();
+            ESP_LOGI("hvac_sensor", "Dallas return temperature received: %.2f C", x);
+        - script.execute: check_thermal_observation_inputs
+
+  - platform: dallas_temp
+    one_wire_id: bus_21
+    address: ${after_cleaner_probe_address}
+    name: "after_cleaner"
+    update_interval: 15s
+
+  - platform: dallas_temp
+    one_wire_id: bus_21
+    address: ${supply_probe_address}
+    id: dallas_supply_temp
+    name: "supply_temp"
+    update_interval: 15s
+    on_value:
+      - lambda: supply_heat_guard::dallas_supply().deliver(x, millis());
+      - script.execute: check_thermal_observation_inputs
+
+  - platform: template
+    name: "Hallway Temperature (Thermostat)"
+    id: hallway_temperature_c
+    device_class: temperature
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      const float hallway_f = id(buffered_hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (isnan(hallway_f) || isnan(return_c)) {
+        return NAN;
+      }
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      if (fabsf(hallway_f - return_f) > id(max_hallway_return_delta_f).state) return NAN;
+      return (id(buffered_hallway_temperature_f).state - 32.0f) * (5.0f / 9.0f);
+    on_value:
+      then:
+        - delay: 10ms
+        - lambda: |-
+            const std::string mode_str = id(furnace_override_mode);
+            climate::ClimateAction corrected = climate::CLIMATE_ACTION_IDLE;
+            if (id(furnace_climate).mode == climate::CLIMATE_MODE_OFF && mode_str == "PID") {
+              corrected = climate::CLIMATE_ACTION_OFF;
+            } else if (id(furnace_climate).mode == climate::CLIMATE_MODE_HEAT && id(pid_heat_demand) > 0.0f) {
+              corrected = climate::CLIMATE_ACTION_HEATING;
+            } else if (id(furnace_climate).mode == climate::CLIMATE_MODE_COOL && id(pid_cool_demand) > 0.0f) {
+              corrected = climate::CLIMATE_ACTION_COOLING;
+            }
+            if (id(furnace_climate).action != corrected) {
+              id(furnace_climate).action = corrected;
+              id(furnace_climate).publish_state();
+            }

@@ -1,0 +1,63 @@
+sensor:
+  # Read-only configuration snapshots for Home Assistant Recorder.
+  # Keep the temperature-related values in °C, including steps and offsets.
+  - !include
+    file: fragments/pid_temperature_snapshot.yaml
+    vars: {snapshot_name: "PID Visual Min Temperature", snapshot_decimals: 2, snapshot_value: "${pid_visual_min_temperature}"}
+
+  - !include
+    file: fragments/pid_temperature_snapshot.yaml
+    vars: {snapshot_name: "PID Visual Max Temperature", snapshot_decimals: 2, snapshot_value: "${pid_visual_max_temperature}"}
+
+  - !include
+    file: fragments/pid_temperature_snapshot.yaml
+    vars: {snapshot_name: "PID Visual Temperature Step", snapshot_decimals: 2, snapshot_value: "${pid_visual_temperature_step}"}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Kp", snapshot_decimals: 6, snapshot_value: "${pid_kp}"}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Ki", snapshot_decimals: 6, snapshot_value: "${pid_ki}"}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Kd", snapshot_decimals: 6, snapshot_value: "${pid_kd}"}
+
+  # Review-only results for Home Assistant Recorder; not active PID settings.
+  - !include
+    file: fragments/pid_proposed_gain.yaml
+    vars: {proposal_name: "PID Autotune Proposed Kp", proposal_id: pid_autotune_proposed_kp}
+
+  - !include
+    file: fragments/pid_proposed_gain.yaml
+    vars: {proposal_name: "PID Autotune Proposed Ki", proposal_id: pid_autotune_proposed_ki}
+
+  - !include
+    file: fragments/pid_proposed_gain.yaml
+    vars: {proposal_name: "PID Autotune Proposed Kd", proposal_id: pid_autotune_proposed_kd}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Output Averaging Samples", snapshot_decimals: 0, snapshot_value: "${pid_output_averaging_samples}"}
+
+  - !include
+    file: fragments/pid_temperature_snapshot.yaml
+    vars: {snapshot_name: "PID Deadband High Threshold", snapshot_decimals: 3, snapshot_value: "${pid_deadband_threshold_high}"}
+
+  - !include
+    file: fragments/pid_temperature_snapshot.yaml
+    vars: {snapshot_name: "PID Deadband Low Threshold", snapshot_decimals: 3, snapshot_value: "${pid_deadband_threshold_low}"}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Deadband Kp Multiplier", snapshot_decimals: 6, snapshot_value: "${pid_deadband_kp_multiplier}"}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Deadband Ki Multiplier", snapshot_decimals: 6, snapshot_value: "${pid_deadband_ki_multiplier}"}
+
+  - !include
+    file: fragments/pid_snapshot.yaml
+    vars: {snapshot_name: "PID Deadband Kd Multiplier", snapshot_decimals: 6, snapshot_value: "${pid_deadband_kd_multiplier}"}

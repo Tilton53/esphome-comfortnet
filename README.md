@@ -83,6 +83,21 @@ Demand commands accept 0–100 percent and a 1–15 minute refresh duration. Fan
 
 The `ComfortNet Queued Messages` diagnostic sensor reports the pending request queue depth. It includes a request that has been transmitted but is still awaiting its protocol response; it does not include scheduled polls that have not yet entered the pending queue.
 
+## Home Assistant furnace configuration
+
+Start with [`homeassistant.yaml`](homeassistant.yaml) for site settings: device
+identity, network setup, sensor entities, pins, and probe addresses. It loads
+the following local packages; keep their paths relative to the entry point.
+
+| Area | Packages |
+| --- | --- |
+| Sensors and history | [Hallway inputs](packages/furnace_site/hallway_inputs.yaml), [duct and thermostat sensors](packages/furnace_site/duct_and_thermostat_sensors.yaml), [PID history](packages/furnace_site/pid_history.yaml), [thermal diagnostics](packages/furnace_site/thermal_diagnostics.yaml), [controller diagnostics](packages/furnace_site/controller_diagnostics.yaml) |
+| Climate and commissioning | [PID climate and outputs](packages/furnace_site/pid_climate.yaml), [manual autotune](packages/furnace_site/autotune.yaml), [commissioning controls and damper placeholders](packages/furnace_site/commissioning.yaml) |
+| Demand and schedules | [Central supervisor](packages/furnace_site/supervisor.yaml) |
+
+The supervisor remains the single ComfortNet demand writer for this thermostat
+configuration. The other packages provide inputs, controls, and diagnostics.
+
 ## Shadow room requests
 
 The [Home Assistant example](homeassistant.yaml) instantiates the [room package](packages/room_shadow.yaml)
@@ -147,8 +162,9 @@ queue depth, and inactive-channel rules (primary mode may omit heat=0 when
 cooling is active). In non-primary mode a valid zero can enter the pending
 queue when joined. Neither result proves what the board received or did, and
 earlier demand may still be effective. Reported airflow and climate action are
-not command acknowledgments. The existing low-level manual ComfortNet services
-are outside this supervisor guard. Keep the furnace's own protections in service.
+not command acknowledgments. The Home Assistant supervisor configuration rejects the inherited low-level
+manual furnace demand services; standalone configurations retain their defaults.
+Keep the furnace's own protections in service.
 
 ### Run the native-only autotune checks
 
@@ -186,19 +202,76 @@ even after deliberately leaving non-baseline runtime gains in RAM and syncing
 climate state. Stock preferences store settings such as mode and setpoint,
 not PID gains. No trial value is written to configuration or promoted.
 
-### Before any physical or live commissioning
+### Manual PID autotune in Home Assistant
 
-No live tuner or enable switch is included. Do not consider supervised live
-autotune until shadow zoning has been reviewed, every damper has continuously
-monitored open-position proof, and airflow and static pressure are within
-equipment limits. Require fresh equipment-side proof of control and command
-application, independent of local queue/cache acceptance, with a verified
-stop or lease-expiry path on loss of control. Require exclusive authority over
-one selected heat or cool mode, with no room calls, overrides, manual commands,
-or competing controllers. Verify fail-closed cancellation and stable baseline
-restoration on the exact deployed version. Keep all board and supervisor
-protections; if a clamp prevents oscillation, abort rather than relaxing it.
-No physical testing or deployment was performed for these checks.
+**Off by default.** The two configuration buttons, **Start PID Autotune**
+and **Stop PID Autotune**, are present even when Start is gated. Boot, API
+connect, and a restored thermostat mode or setpoint cannot start a trial.
+This configuration uses the local checkout's packages and external component;
+keep those sources alongside the YAML instead of mixing it with remote copies.
+
+- Leave `pid_autotune_fixed_open_heat_commissioned` at `false` on unreviewed
+  equipment. Only a separately reviewed installation with fixed-open duct
+  paths, verified airflow/static pressure, an isolated primary with no competing
+  controller or alternate demand writer, and verified zero-request and lease
+  behavior is eligible for the local firmware opt-in. The four damper switches
+  are logic placeholders, **not** open-position proof. Do not use this opt-in
+  with moving dampers or infer airflow from a switch state.
+- For a commissioned trial, choose **Heat** on **Furnace Thermostat** and
+  **PID** on **Furnace Operating Override**, with a valid target. Press **Start
+  PID Autotune** while the last normal supervisor request and the board are idle.
+  The firmware rejects starts lacking fresh agreeing hallway/return readings,
+  an unclamped supply reading, primary authority, or a fault-free, idle furnace
+  snapshot. Hallway freshness means HA delivery within 60 s, not measurement
+  age; the return and supply limits are 35 s. A source that does not publish
+  while its temperature is unchanged can make the trial abort. Do not change
+  the mode, target, dampers or override while running.
+- This is **furnace HEAT only**. Cool/Auto/Off are not alternate trial modes.
+  Furnace Cool Actual is checked for inactivity; it does not establish outdoor
+  unit control, actual compressor state, airflow, or anti-short-cycle timing.
+  Cooling needs independent verification of those items before it can be added.
+- The supervisor suppresses room contributions, override demands and automatic
+  damper closures during the trial. Nonzero relay requests are capped at 10%,
+  can advance on the existing 15 s pass, and expire on a 20-minute trial limit.
+  The supervisor also checks for aborts every 250 ms; it can drop demand sooner
+  but cannot raise it between full passes. Supply derating or cutoff, and the
+  existing near-target limits, can prevent a usable oscillation. Local queue
+  acceptance is never confirmation: the firmware requires a fresh direct
+  primary furnace `0x82` snapshot (age under 25 s), with new board data to confirm
+  each relay phase within 35 s. The board must report heat active and the
+  selected request, or idle on the off phase. Verify the particular board's
+  status format and response before commissioning. Unrecognized or missing
+  telemetry is not treated as zero.
+- Press **Stop PID Autotune** to cancel, and set the thermostat to **Off**
+  before using the existing **Restart ESP** button if there should be no normal
+  heat call after recovery. Every trial outcome (including a proposal) locks
+  normal demand until a manual restart. It requests zero; it does **not**
+  physically shut down equipment. Primary trial requests use a one-minute lease
+  field rather than the normal two-minute field. Frames already transmitted,
+  bus loss, firmware stalls, and the board's treatment of leases can delay or
+  prevent stopping. Keep equipment safeties in service; do not rely on the UI
+  as an emergency stop. If status is missing, stopped is unknown.
+- The exact-version standalone ESPHome tuner reports review-only gains to the
+  device log and the **PID Autotune Proposed Kp**, **Ki**, and **Kd** template
+  sensors when it returns a valid proposal. In Home Assistant History, select
+  those entities to compare proposals with the configured PID gain sensors.
+  Recorder must include them and receive the result before the controller
+  restarts. The sensors start without a result after reboot; previously recorded
+  values remain in Home Assistant subject to its retention settings. Aborted
+  trials do not publish gains, and the thermostat PID never receives trial
+  gains. No result or arm state is saved on the controller. A one-byte device preference is synced and
+  read back before arming and updated on stop. At boot the device logs the prior
+  reason (including a shutdown hook or unknown reset/power interruption when
+  applicable), even without a connected HA log client. It requests zero until
+  a newer, fresh, fault-free idle snapshot reports **both** furnace actuals
+  zero. Only then does it clear the record and allow normal supervision again.
+  Recovery never auto-restarts or reboots the device. Erased/unreadable device
+  storage cannot reconstruct a prior trial.
+
+The native fixture also exercises the production trial state machine and
+preference recovery, separate from the original stock PID lifecycle fixture.
+Host tests and a firmware compile are not tests of ComfortNet bus timing,
+physical airflow, lease enforcement or actual furnace shutdown.
 
 Contributors will want to install esphome and pre-commit, then install pre-commit hooks for your forked repo:
 

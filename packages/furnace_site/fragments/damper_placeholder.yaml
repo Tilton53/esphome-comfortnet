@@ -1,0 +1,9 @@
+platform: template
+name: "${room_name} Damper (logic placeholder)"
+id: ${damper_id}
+optimistic: true
+restore_mode: RESTORE_DEFAULT_ON
+turn_on_action:
+  - lambda: ESP_LOGD("damper", "${room_name} damper commanded open; output is not wired");
+turn_off_action:
+  - lambda: ESP_LOGD("damper", "${room_name} damper commanded closed; output is not wired");

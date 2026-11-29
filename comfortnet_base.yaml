@@ -12,6 +12,7 @@ substitutions:
   logger_level: WARN
   comfortnet_update_interval: 30s
   comfortnet_primary_mode: "false"
+  comfortnet_allow_manual_furnace_commands: "true"
   device_type: "0x1D" # Gateway device ID
   ct_version: 2 # Version of ClimateTalk (either 1 or 2)
 esphome:
@@ -74,6 +75,10 @@ api:
         duration_minutes: int
       then:
         - lambda: |-
+            if (!${comfortnet_allow_manual_furnace_commands}) {
+              ESP_LOGW("comfortnet", "Manual furnace demand rejected: supervisor owns demand");
+              return;
+            }
             id(comfortnet_id).furnace_set_demand(comfortnet::CommandType::HEAT_DEMAND, demand_percent,
                                                  duration_minutes);
     - service: furnace_set_cool_demand
@@ -82,6 +87,10 @@ api:
         duration_minutes: int
       then:
         - lambda: |-
+            if (!${comfortnet_allow_manual_furnace_commands}) {
+              ESP_LOGW("comfortnet", "Manual furnace demand rejected: supervisor owns demand");
+              return;
+            }
             id(comfortnet_id).furnace_set_demand(comfortnet::CommandType::COOL_DEMAND, demand_percent,
                                                  duration_minutes);
     - service: furnace_set_backup_heat_demand
@@ -90,6 +99,10 @@ api:
         duration_minutes: int
       then:
         - lambda: |-
+            if (!${comfortnet_allow_manual_furnace_commands}) {
+              ESP_LOGW("comfortnet", "Manual furnace demand rejected: supervisor owns demand");
+              return;
+            }
             id(comfortnet_id).furnace_set_demand(comfortnet::CommandType::BACK_UP_HEAT_DEMAND,
                                                  demand_percent, duration_minutes);
     - service: furnace_set_defrost_heat_demand
@@ -98,6 +111,10 @@ api:
         duration_minutes: int
       then:
         - lambda: |-
+            if (!${comfortnet_allow_manual_furnace_commands}) {
+              ESP_LOGW("comfortnet", "Manual furnace demand rejected: supervisor owns demand");
+              return;
+            }
             id(comfortnet_id).furnace_set_demand(comfortnet::CommandType::DEFROST_HEAT_DEMAND,
                                                  demand_percent, duration_minutes);
     - service: furnace_set_aux_heat_demand
@@ -106,6 +123,10 @@ api:
         duration_minutes: int
       then:
         - lambda: |-
+            if (!${comfortnet_allow_manual_furnace_commands}) {
+              ESP_LOGW("comfortnet", "Manual furnace demand rejected: supervisor owns demand");
+              return;
+            }
             id(comfortnet_id).furnace_set_demand(comfortnet::CommandType::AUX_HEAT_DEMAND, demand_percent,
                                                  duration_minutes);
     - service: furnace_set_fan_demand
@@ -115,6 +136,10 @@ api:
         duration_minutes: int
       then:
         - lambda: |-
+            if (!${comfortnet_allow_manual_furnace_commands}) {
+              ESP_LOGW("comfortnet", "Manual furnace demand rejected: supervisor owns demand");
+              return;
+            }
             id(comfortnet_id).furnace_set_fan_demand(mode, demand_percent, duration_minutes);
     - service: comfortnet_get_user_menu
       variables:

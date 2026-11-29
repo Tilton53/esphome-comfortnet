@@ -1,0 +1,134 @@
+globals:
+  - id: dry_demand_was_queued
+    type: bool
+    initial_value: 'false'
+  # TemplateSelect does not expose a .state member to C++; mirror its selected
+  # option here from set_action so the interval controller can read it safely.
+  - id: furnace_override_mode
+    type: std::string
+    initial_value: '"PID"'
+
+number:
+  # Commissioning controls. The hallway is the PID master; room inputs may
+  # only request demand inside the hallway offset guard. Sensor mismatch makes
+  # the PID input unavailable and blocks heating/cooling demand.
+  - platform: template
+    name: "Maximum Hallway-Return Difference"
+    id: max_hallway_return_delta_f
+    unit_of_measurement: "°F"
+    min_value: 1.0
+    max_value: 10.0
+    step: 0.5
+    initial_value: 5
+    optimistic: true
+    on_value:
+      - script.execute: check_thermal_observation_inputs
+    # Dallas return sensor is compared to the hallway HA sensor after converting
+    # native Dallas °C to °F. Above this difference, thermal demand is inhibited.
+  - platform: template
+    name: "Maximum Hallway Offset for Room Calls"
+    id: max_hallway_zone_offset_f
+    unit_of_measurement: "°F"
+    min_value: 1.0
+    max_value: 10.0
+    step: 0.5
+    initial_value: 4.0
+    optimistic: true
+    # In HEAT, a room-only call is blocked if hallway is this far above target;
+    # in COOL it is blocked if hallway is this far below target. Fan may run.
+  - platform: template
+    name: "Room Demand Deadband"
+    id: room_demand_deadband_f
+    unit_of_measurement: "°F"
+    min_value: 0.5
+    max_value: 5.0
+    step: 0.5
+    initial_value: 1.0
+    optimistic: true
+    # Rooms within this many °F of the main target do not request demand.
+  - platform: template
+    name: "Maximum Dampened Rooms"
+    id: maximum_dampened_rooms
+    min_value: 0
+    max_value: 4
+    step: 1
+    initial_value: 1
+    optimistic: true
+    # Logic-only closure cap: logic also limits closure so at least one room
+    # with a valid sensor remains open. Start low and verify system airflow.
+  - platform: template
+    name: "Fan-Only Demand"
+    id: fan_only_demand_percent
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 50
+    optimistic: true
+    # Manual fan demand (0-100%) used for a blocked zone request only.
+  - platform: template
+    name: "Dry Mode Target Humidity"
+    id: dry_target_humidity
+    unit_of_measurement: "%"
+    min_value: 30
+    max_value: 70
+    step: 1
+    initial_value: 55
+    optimistic: true
+    # Dry mode requests dehumidification above this RH target plus 2% hysteresis.
+  - platform: template
+    name: "Maximum Supply Air Temperature"
+    id: max_supply_temp_c
+    unit_of_measurement: "°C"
+    min_value: 45.0
+    max_value: 70.0
+    step: 0.5
+    initial_value: 60.0
+    optimistic: true
+    on_value:
+      - script.execute: check_thermal_observation_inputs
+    # Soft-throttles heat demand starting 3 °C below this target and cuts heat
+    # to 0% if supply_temp reaches this ceiling or the reading is unavailable.
+
+select:
+  # ESPHome PID climate exposes its native HEAT/COOL/OFF choices. This
+  # companion selector adds Fan Only, Dry, and single-setpoint Auto Heat/Cool
+  # while preserving the PID climate as the normal HEAT/COOL controller.
+  # These are a separate override entity, not additional native PID modes.
+  - platform: template
+    name: "Furnace Operating Override"
+    id: furnace_operating_override
+    optimistic: true
+    initial_option: "PID"
+    options:
+      - "PID"
+      - "Auto Heat/Cool"
+      - "Fan Only"
+      - "Dry"
+      - "Off"
+    set_action:
+      - lambda: |-
+          id(furnace_override_mode) = x;
+          ESP_LOGI("furnace_mode", "Operating override: %s", x.c_str());
+          if (x != "PID") manual_autotune::session().stop(manual_autotune::Record::MODE_CHANGE);
+      - script.execute:
+          id: supervise_furnace
+          full_pass: false
+          start_trial: false
+          stop_trial: false
+
+switch:
+  # Logic-only placeholders, not wired outputs. ON represents open and OFF
+  # represents closed. See README commissioning prerequisites before wiring.
+  - !include
+    file: fragments/damper_placeholder.yaml
+    vars: {room_name: "Room 1", damper_id: zone_1_damper}
+  - !include
+    file: fragments/damper_placeholder.yaml
+    vars: {room_name: "Room 2", damper_id: zone_2_damper}
+  - !include
+    file: fragments/damper_placeholder.yaml
+    vars: {room_name: "Room 3", damper_id: zone_3_damper}
+  - !include
+    file: fragments/damper_placeholder.yaml
+    vars: {room_name: "Room 4", damper_id: zone_4_damper}

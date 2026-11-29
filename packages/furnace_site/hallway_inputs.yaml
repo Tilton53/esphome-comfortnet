@@ -1,0 +1,91 @@
+sensor:
+  # --- TEMPERATURE ---
+  - platform: homeassistant
+    id: hallway_temperature_f
+    name: "Hallway Temperature Source (Home Assistant)"
+    entity_id: ${hallway_temperature_entity}
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    on_value:
+      then:
+        - lambda: |-
+            id(trial_hallway_valid) = std::isfinite(x);
+            id(trial_hallway_at) = millis();
+        - if:
+            condition:
+              lambda: 'return std::isfinite(x);'
+            then:
+              - lambda: |-
+                  ESP_LOGI("hvac_sensor", "HA hallway temperature received: %.1f F", x);
+                  ++id(thermal_temperature_deliveries);
+              - sensor.template.publish:
+                  id: buffered_hallway_temperature_f
+                  state: !lambda 'return x;'
+              - script.execute: temp_expiration_timer
+            else:
+              - lambda: |-
+                  ESP_LOGW("hvac_sensor", "Invalid HA hallway temperature; holding buffer without renewal.");
+              - script.execute: check_thermal_observation_inputs
+
+  - platform: template
+    id: buffered_hallway_temperature_f
+    name: "Hallway Temperature (Buffered)"
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    on_value:
+      - script.execute: check_thermal_observation_inputs
+
+  # --- HUMIDITY ---
+  - platform: homeassistant
+    id: hallway_humidity
+    entity_id: ${hallway_humidity_entity}
+    internal: true
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return std::isfinite(x) && x >= 0.0f && x <= 100.0f;'
+            then:
+              - lambda: |-
+                  ESP_LOGI("hvac_sensor", "HA hallway humidity received: %.1f%%", x);
+              - sensor.template.publish:
+                  id: buffered_hallway_humidity
+                  state: !lambda 'return x;'
+              - script.execute: humidity_expiration_timer
+            else:
+              - lambda: |-
+                  ESP_LOGW("hvac_sensor", "Invalid HA hallway humidity; holding buffer without renewal.");
+              - script.execute: check_thermal_observation_inputs
+
+  - platform: template
+    id: buffered_hallway_humidity
+    internal: true
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    on_value:
+      - script.execute: check_thermal_observation_inputs
+
+api:
+  on_client_connected:
+    - lambda: id(home_assistant_api_connected) = true;
+    # Ask HA to update the sources, but only valid deliveries renew a buffer.
+    # HA may replay a stored state; delivery time is not measurement time.
+    # An unchanged source without valid deliveries can expire while connected.
+    - delay: 2s
+    - homeassistant.action:
+        action: homeassistant.update_entity
+        data:
+          entity_id: ${hallway_temperature_entity}
+    - homeassistant.action:
+        action: homeassistant.update_entity
+        data:
+          entity_id: ${hallway_humidity_entity}
+  on_client_disconnected:
+    - lambda: id(home_assistant_api_connected) = false;
+    - script.execute:
+        id: supervise_furnace
+        full_pass: false
+        start_trial: false
+        stop_trial: false

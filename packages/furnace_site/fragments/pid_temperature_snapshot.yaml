@@ -1,0 +1,5 @@
+platform: template
+name: "${snapshot_name}"
+unit_of_measurement: "°C"
+accuracy_decimals: ${snapshot_decimals}
+lambda: 'return ${snapshot_value};'

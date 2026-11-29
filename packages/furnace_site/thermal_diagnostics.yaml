@@ -1,0 +1,101 @@
+sensor:
+  - platform: template
+    name: "Hallway to Return Temperature Difference"
+    id: hallway_return_delta_f
+    unit_of_measurement: "°F"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      const float hallway_f = id(buffered_hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (isnan(hallway_f) || isnan(return_c)) {
+        return NAN;
+      }
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      return fabsf(hallway_f - return_f);
+
+  - platform: template
+    name: "Supply-to-Return Air Temperature Difference"
+    id: supply_return_temperature_difference
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      if (isnan(id(dallas_supply_temp).state) || isnan(id(dallas_return_temp).state)) {
+        return NAN;
+      }
+      return id(dallas_supply_temp).state - id(dallas_return_temp).state;
+
+  # Commanded-state observation, not actual equipment runtime or gain learning.
+  - platform: template
+    name: "Building Thermal Rate"
+    id: building_thermal_rate
+    unit_of_measurement: "°F/h"
+    accuracy_decimals: 2
+    update_interval: 15min
+    lambda: |-
+      id(check_thermal_observation_inputs).execute();
+      const float current_f = id(buffered_hallway_temperature_f).state;
+      const uint32_t now_ms = millis();
+      constexpr uint32_t max_gap_ms = ${thermal_max_supervisor_gap_ms};
+      const uint8_t mode = id(thermal_command_class);
+      const bool can_sample = id(thermal_inputs_healthy) && mode != 0 &&
+          now_ms - id(thermal_last_supervisor_ms) <= max_gap_ms;
+      const uint32_t elapsed_ms = now_ms - id(thermal_sample_time_ms);
+      const bool had_sample = id(thermal_sample_initialized);
+      const uint32_t deliveries = id(thermal_temperature_deliveries);
+      float rate = NAN;
+      const char *status = "unknown_no_baseline";
+      if (!can_sample) {
+        status = id(thermal_supervisor_seen) ? "excluded_current_state_or_gap" : "unknown_no_supervisor";
+      } else if (had_sample) {
+        if (id(thermal_window_interrupted) || elapsed_ms == 0 || elapsed_ms > 900000u + max_gap_ms) {
+          status = "excluded_interrupted_window";
+        } else if (deliveries == id(thermal_sample_deliveries)) {
+          status = "excluded_no_temperature_delivery";
+        } else {
+          rate = (current_f - id(thermal_sample_temperature_f)) * 3600000.0f / elapsed_ms;
+          status = mode == 1 ? "heat_only" : (mode == 2 ? "cool_only" : "idle");
+        }
+      }
+      // Whether or not the old window passed, only a healthy endpoint can seed the next one.
+      id(thermal_sample_initialized) = can_sample;
+      if (can_sample) {
+        id(thermal_sample_temperature_f) = current_f;
+        id(thermal_sample_time_ms) = now_ms;
+        id(thermal_sample_deliveries) = deliveries;
+      }
+      id(thermal_window_interrupted) = false;
+      id(building_thermal_rate_window).publish_state(status);
+      ESP_LOGI("thermal_window", "commanded_window=%s elapsed_ms=%lu rate_f_per_h=%.2f",
+               status, static_cast<unsigned long>(had_sample ? elapsed_ms : 0), rate);
+      return rate;
+
+text_sensor:
+  - platform: template
+    name: "Building Thermal Rate Commanded Window"
+    id: building_thermal_rate_window
+    update_interval: never
+
+  - platform: template
+    name: "Hallway-Return Sensor Check"
+    id: hallway_return_sensor_check
+    update_interval: 30s
+    lambda: |-
+      const float hallway_f = id(buffered_hallway_temperature_f).state;
+      const float return_c = id(dallas_return_temp).state;
+      if (isnan(hallway_f)) return {"Buffered hallway temperature unavailable or expired"};
+      if (isnan(return_c)) return {"Dallas return_temp unavailable; check probe address/wiring"};
+      const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
+      const float difference_f = fabsf(hallway_f - return_f);
+      const char* status = id(home_assistant_api_connected) ? "OK" : "OK (HA Offline - Buffered)";
+      if (difference_f > id(max_hallway_return_delta_f).state) {
+        char message[96];
+        snprintf(message, sizeof(message), "Mismatch: Hallway %.1f F, return %.1f F, delta %.1f F (limit %.1f)",
+                 hallway_f, return_f, difference_f, id(max_hallway_return_delta_f).state);
+        return {message};
+      }
+      char message[96];
+      snprintf(message, sizeof(message), "%s: Hallway %.1f F, return %.1f F, delta %.1f F",
+               status, hallway_f, return_f, difference_f);
+      return {message};

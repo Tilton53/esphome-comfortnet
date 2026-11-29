@@ -1,0 +1,9 @@
+id: ${timer_id}
+mode: restart
+then:
+  - delay: 15min
+  - lambda: |-
+      ESP_LOGE("hvac_sensor", "${buffer_label} buffer expired! Setting to NAN.");
+  - sensor.template.publish:
+      id: ${buffer_id}
+      state: !lambda 'return NAN;'

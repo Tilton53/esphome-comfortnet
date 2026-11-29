@@ -1,0 +1,5 @@
+platform: template
+name: "${proposal_name}"
+id: ${proposal_id}
+accuracy_decimals: 8
+update_interval: never

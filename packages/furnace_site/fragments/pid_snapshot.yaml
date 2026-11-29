@@ -1,0 +1,4 @@
+platform: template
+name: "${snapshot_name}"
+accuracy_decimals: ${snapshot_decimals}
+lambda: 'return ${snapshot_value};'

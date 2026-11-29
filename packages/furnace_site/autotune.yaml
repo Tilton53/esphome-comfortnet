@@ -1,0 +1,56 @@
+esphome:
+  on_boot:
+    priority: 790  # After preferences/logger initialization; before network components.
+    then:
+      - lambda: |-
+          manual_autotune::session().boot();
+          id(comfortnet_id).set_trial_demand_guard(manual_autotune::session().owns_demands());
+  on_shutdown:
+    priority: 700
+    then:
+      - lambda: manual_autotune::session().shutdown();
+      - script.execute:
+          id: supervise_furnace
+          full_pass: false
+          start_trial: false
+          stop_trial: false
+
+globals:
+  - id: trial_hallway_valid
+    type: bool
+    initial_value: 'false'
+  - id: trial_return_valid
+    type: bool
+    initial_value: 'false'
+  - id: trial_hallway_at
+    type: uint32_t
+    initial_value: '0'
+  - id: trial_return_at
+    type: uint32_t
+    initial_value: '0'
+  - id: trial_nominal_idle
+    type: bool
+    initial_value: 'false'
+  - id: home_assistant_api_connected
+    type: bool
+    initial_value: 'false'
+
+button:
+  - platform: template
+    name: "Start PID Autotune"
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: supervise_furnace
+          full_pass: false
+          start_trial: true
+          stop_trial: false
+  - platform: template
+    name: "Stop PID Autotune"
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: supervise_furnace
+          full_pass: false
+          stop_trial: true
+          start_trial: false

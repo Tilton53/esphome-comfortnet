@@ -108,10 +108,109 @@ void restore(pid::PIDClimate &pid) {
   require(baseline(pid), "baseline getter readback");
 }
 
+void manual(std::string_view test, pid::PIDClimate &heat, pid::PIDClimate &cool) {
+  using namespace manual_autotune;
+  auto marker = global_preferences->make_preference<uint8_t>(RECORD_KEY, true);
+  const auto recorded = [&] {
+    uint8_t raw = 0;
+    marker.load(&raw);
+    return static_cast<Record>(raw);
+  };
+  Trial trial;
+  trial.boot();
+  Inputs in{100, 1, 1, true, true, true, true, false, false, true, 20, 66, 0, 0, 0};
+  require(baseline(heat) && baseline(cool) && !trial.active(), "boot disarmed at configured gains");
+  if (test.starts_with("manual-recover-")) {
+    const auto expected = test.ends_with("abort") ? Record::USER_STOP :
+        (test.ends_with("shutdown") ? Record::GRACEFUL_REBOOT : Record::RUNNING);
+    require(recorded() == expected && trial.owns_demands(), "persisted reason and recovery latch");
+    require(trial.start(in, true) && trial.poll(in, true) == 0, "cannot start from boot recovery");
+    trial.after_recovery_zero(in, true);
+    trial.after_recovery_zero(in, true);
+    require(trial.owns_demands(), "cached zero rejected");
+    ++in.board_seq;
+    in.board_fresh = false;
+    trial.after_recovery_zero(in, true);
+    require(trial.owns_demands(), "stale zero rejected");
+    in.board_fresh = true;
+    in.cool_actual = 1;
+    trial.after_recovery_zero(in, true);
+    require(trial.owns_demands(), "both channels must show stopped");
+    ++in.board_seq;
+    in.cool_actual = 0;
+    trial.after_recovery_zero(in, true);
+    require(!trial.owns_demands() && trial.poll(in, true) == 0 && recorded() == Record::CLEAR,
+            "fresh board zero clears record without arming");
+    return;
+  }
+  require(!trial.owns_demands() && trial.start(in, false) && recorded() == Record::CLEAR,
+          "healthy default disabled without a write");
+  const auto blocked = [&](Inputs bad) { require(trial.start(bad, true) && !trial.active(), "start gate refused"); };
+  auto bad = in;
+  bad.heat_mode = false; blocked(bad);
+  bad = in; bad.board_fresh = false; blocked(bad);
+  bad = in; bad.heat_actual = 1; blocked(bad);
+  bad = in; bad.cool_actual = 1; blocked(bad);
+  bad = in; bad.fault = true; blocked(bad);
+  bad = in; bad.competing = true; blocked(bad);
+  bad = in; bad.local_idle = false; blocked(bad);
+  bad = in; bad.target_c = NAN; blocked(bad);
+  bad = in; bad.supply_ok = false; blocked(bad);
+  bad = in; bad.sensors_ok = false; blocked(bad);
+  require(trial.start(in, true) == nullptr && recorded() == Record::RUNNING, "marker before first command");
+  require(trial.start(in, true) && trial.poll(in, false) == 0, "no duplicate or output before full pass");
+  require(trial.poll(in, true) == RELAY_PCT, "standalone relay reaches capped output on supervisor pass");
+  if (test == "manual-interrupt") return;
+  if (test == "manual-crossing") {
+    in.heat_requested = 20;
+    in.heat_actual = 20;
+    ++in.board_seq;
+    ++in.sample_seq;
+    in.hallway_f = 68.15f;
+    require(trial.poll(in, false) == 0 && trial.active(), "confirmed crossing can drop relay immediately");
+    ++in.board_seq;
+    ++in.sample_seq;
+    in.heat_requested = 0;
+    in.heat_actual = 0;
+    in.hallway_f = 67.5f;
+    require(trial.poll(in, false) == 0 && trial.poll(in, true) == RELAY_PCT, "relay rises only on nominal pass");
+    require(baseline(heat) && baseline(cool), "baseline unchanged across relay phases");
+    return;
+  }
+  Record expected = Record::CLEAR;
+  if (test == "manual-abort") { trial.stop(Record::USER_STOP); expected = Record::USER_STOP; }
+  if (test == "manual-shutdown") { trial.shutdown(); expected = Record::GRACEFUL_REBOOT; }
+  if (test == "manual-lost-bus") { in.board_fresh = false; expected = Record::STATUS_LOST; }
+  if (test == "manual-mode") { in.heat_mode = false; expected = Record::MODE_CHANGE; }
+  if (test == "manual-target") { in.target_c += 0.5f; expected = Record::MODE_CHANGE; }
+  if (test == "manual-stale-input") { in.sensors_ok = false; expected = Record::INPUT_LOST; }
+  if (test == "manual-fault") { in.fault = true; expected = Record::BOARD_FAULT; }
+  if (test == "manual-competing") { in.cool_actual = 1; expected = Record::COMPETING; }
+  if (test == "manual-supply") { in.supply_ok = false; expected = Record::LIMIT; }
+  if (test == "manual-near-target") { in.hallway_f = 67.9f; expected = Record::LIMIT; }
+  if (test == "manual-no-actual") { in.now += CONFIRM_MS; expected = Record::NO_RESPONSE; }
+  if (test == "manual-timeout") {
+    in.heat_actual = 20;
+    in.heat_requested = 20;
+    ++in.board_seq;
+    in.now += MAX_RUN_MS;
+    expected = Record::TIMEOUT;
+  }
+  require(expected != Record::CLEAR && trial.poll(in, false) == 0 && recorded() == expected,
+          "fault forces zero and records reason even between full passes");
+  require(!trial.active() && trial.owns_demands(), "normal PID stays locked until reboot");
+  require(baseline(heat) && baseline(cool), "standalone tuner never alters main PID baseline");
+}
+
 void run(pid::PIDClimate &heat, pid::PIDClimate &cool, sensor::Sensor &heat_temp, sensor::Sensor &cool_temp) {
   const auto *env = std::getenv("AUTOTUNE_CASE");
   require(env != nullptr, "explicit case selection");
   const std::string_view test(env);
+  if (test.starts_with("manual-")) {
+    manual(test, heat, cool);
+    std::printf("PASS %s\n", env);
+    std::exit(0);
+  }
   const bool heating = test != "cool-near-target";
   auto &pid = heating ? heat : cool;
   auto &sensor = heating ? heat_temp : cool_temp;

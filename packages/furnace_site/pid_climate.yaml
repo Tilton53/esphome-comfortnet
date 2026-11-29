@@ -1,0 +1,78 @@
+globals:
+  - id: pid_heat_demand
+    type: float
+    initial_value: '0.0'
+  - id: pid_cool_demand
+    type: float
+    initial_value: '0.0'
+
+output:
+  # PID outputs are cached here; the interval below refreshes ComfortNet's
+  # short-lived demand override instead of flooding the RS-485 command queue.
+  - !include
+    file: fragments/pid_buffered_output.yaml
+    vars: {output_id: furnace_pid_heat_output, demand_id: pid_heat_demand}
+  - !include
+    file: fragments/pid_buffered_output.yaml
+    vars: {output_id: furnace_pid_cool_output, demand_id: pid_cool_demand}
+
+climate:
+  - platform: pid
+    id: furnace_climate
+    name: "Furnace Thermostat"
+    sensor: hallway_temperature_c
+    heat_output: furnace_pid_heat_output
+    cool_output: furnace_pid_cool_output
+    default_target_temperature: 21.1
+    visual:
+      min_temperature: ${pid_visual_min_temperature} °C
+      max_temperature: ${pid_visual_max_temperature} °C
+      temperature_step: ${pid_visual_temperature_step} °C
+    control_parameters:
+      kp: ${pid_kp}
+      ki: ${pid_ki}
+      kd: ${pid_kd}
+      output_averaging_samples: ${pid_output_averaging_samples}
+    deadband_parameters:
+      threshold_high: ${pid_deadband_threshold_high} °C
+      threshold_low: ${pid_deadband_threshold_low} °C
+      kp_multiplier: ${pid_deadband_kp_multiplier}
+      ki_multiplier: ${pid_deadband_ki_multiplier}
+      kd_multiplier: ${pid_deadband_kd_multiplier}
+    on_control:
+      - lambda: |-
+          const auto &mode = x.get_mode();
+          const auto &target = x.get_target_temperature();
+          if ((mode && *mode != id(furnace_climate).mode) ||
+              (target && *target != id(furnace_climate).target_temperature)) {
+            manual_autotune::session().stop(manual_autotune::Record::MODE_CHANGE);
+          }
+      - script.execute:
+          id: supervise_furnace
+          full_pass: false
+          start_trial: false
+          stop_trial: false
+      - lambda: |-
+          ESP_LOGI("pid_calc", "Target: %.2f C | Current: %.2f C | Error: %.2f C | P: %.4f (%.1f%%) | I: %.4f (%.1f%%) | D: %.4f (%.1f%%) | Total Output: %.4f (%.1f%%)",
+                   id(furnace_climate).target_temperature,
+                   id(furnace_climate).current_temperature,
+                   id(furnace_climate).get_error_value(),
+                   id(furnace_climate).get_proportional_term(),
+                   id(furnace_climate).get_proportional_term() * 100.0f,
+                   id(furnace_climate).get_integral_term(),
+                   id(furnace_climate).get_integral_term() * 100.0f,
+                   id(furnace_climate).get_derivative_term(),
+                   id(furnace_climate).get_derivative_term() * 100.0f,
+                   id(furnace_climate).get_output_value(),
+                   id(furnace_climate).get_output_value() * 100.0f);
+      - lambda: |-
+          const std::string mode_str = id(furnace_override_mode);
+          climate::ClimateAction corrected = climate::CLIMATE_ACTION_IDLE;
+          if (id(furnace_climate).mode == climate::CLIMATE_MODE_OFF && mode_str == "PID") {
+            corrected = climate::CLIMATE_ACTION_OFF;
+          } else if (id(furnace_climate).mode == climate::CLIMATE_MODE_HEAT && id(pid_heat_demand) > 0.0f) {
+            corrected = climate::CLIMATE_ACTION_HEATING;
+          } else if (id(furnace_climate).mode == climate::CLIMATE_MODE_COOL && id(pid_cool_demand) > 0.0f) {
+            corrected = climate::CLIMATE_ACTION_COOLING;
+          }
+          furnace_site::publish_action_if_changed(*id(furnace_climate), corrected);
