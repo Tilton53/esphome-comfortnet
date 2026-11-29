@@ -250,6 +250,7 @@ void Comfortnet::primary_setup_(uint32_t now) {
   this->primary_started_ = true;
   this->primary_conflict_ = false;
   this->primary_furnace_discovered_ = false;
+  this->primary_discovery_queued_ = false;
   this->primary_discovery_sent_ = false;
   this->primary_address_sent_ = false;
   this->primary_waiting_response_ = false;
@@ -271,10 +272,10 @@ void Comfortnet::primary_setup_(uint32_t now) {
   this->last_address_confirm_time_ = now;
   this->last_read_time_ = now;
   this->primary_publish_network_status_(false);
-  ESP_LOGE(TAG,
-           "EXPERIMENTAL primary mode enabled: source=0xFF subnet=0x01 type=0x%02X. "
-           "Keep disabled unless this Goodman-only wire profile has been verified; conflicting masters can disrupt HVAC.",
-           static_cast<unsigned int>(this->device_type_));
+  ESP_LOGW(TAG,
+           "EXPERIMENTAL primary mode started: source=0xFF subnet=0x01 type=0x%02X; "
+           "discovery will begin after %u ms bus probe",
+           static_cast<unsigned int>(this->device_type_), static_cast<unsigned int>(PRIMARY_PROBE_MS));
 }
 
 void Comfortnet::primary_publish_network_status_(bool connected) {
@@ -381,23 +382,33 @@ void Comfortnet::primary_loop_(uint32_t now) {
   if (!this->primary_started_ || this->primary_conflict_) {
     return;
   }
-  if (this->primary_state_ == PrimaryControllerState::PROBING &&
-      now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_) {
+  if ((this->primary_state_ == PrimaryControllerState::PROBING ||
+       this->primary_state_ == PrimaryControllerState::DISCOVERY_SENT) &&
+      now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_ &&
+      !this->primary_discovery_queued_) {
     // The discovery payload's first byte is the node-type filter.
     this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
                                MessageType::NODE_DISCOVERY,
                                {static_cast<uint8_t>(NodeType::GAS_FURNACE)}, false, true);
-    this->primary_discovery_sent_ = true;
+    this->primary_discovery_queued_ = true;
     this->primary_state_ = PrimaryControllerState::DISCOVERY_SENT;
-    ESP_LOGW(TAG, "Experimental primary profile sent furnace discovery on broadcast subnet");
+    ESP_LOGW(TAG, "Experimental primary profile queued NODE_DISCOVERY: dst=0x00 src=0xFF subnet=0x00 filter=0x%02X",
+             static_cast<unsigned int>(NodeType::GAS_FURNACE));
   }
-  if (this->primary_state_ == PrimaryControllerState::DISCOVERY_SENT &&
-      now - this->primary_started_at_ >= PRIMARY_PROBE_MS + PRIMARY_DISCOVERY_TIMEOUT_MS &&
-      !this->primary_furnace_discovered_) {
-    this->primary_state_ = PrimaryControllerState::ERROR;
-    this->primary_publish_network_status_(false);
-    ESP_LOGE(TAG, "Primary-mode discovery timed out; no furnace address assignment will be attempted");
-    return;
+  if (this->primary_state_ == PrimaryControllerState::DISCOVERY_SENT && this->primary_discovery_sent_ &&
+      now - this->primary_discovery_tx_at_ >= PRIMARY_DISCOVERY_TIMEOUT_MS && !this->primary_furnace_discovered_) {
+    if (this->primary_discovery_attempts_ < 3) {
+      ESP_LOGW(TAG, "Primary-mode discovery reply timeout; retrying discovery (%u/3)",
+               static_cast<unsigned int>(this->primary_discovery_attempts_ + 1));
+      this->primary_discovery_sent_ = false;
+      this->primary_state_ = PrimaryControllerState::PROBING;
+      this->primary_started_at_ = now - PRIMARY_PROBE_MS;
+    } else {
+      this->primary_state_ = PrimaryControllerState::ERROR;
+      this->primary_publish_network_status_(false);
+      ESP_LOGE(TAG, "Primary-mode discovery timed out after three attempts; no furnace assignment attempted");
+      return;
+    }
   }
 
   if (this->primary_furnace_discovered_ && !this->primary_address_sent_) {
@@ -477,13 +488,26 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
       (this->primary_tx_queue_.empty() && this->pending_messages_.empty())) {
     return;
   }
+  // Climate/API calls can arrive during primary startup. Do not route MDI
+  // commands until discovery and the furnace address-assignment ACK complete;
+  // only primary startup/control-network frames are eligible before ACTIVE.
+  if (this->primary_state_ != PrimaryControllerState::ACTIVE && this->primary_tx_queue_.empty()) {
+    return;
+  }
   if (now - this->last_read_time_ < PRIMARY_MINIMUM_SLOT_DELAY_MS || this->available() > 0) {
     return;
   }
   // Demand/poll transactions outrank periodic node-list/R2R refreshes, but do
   // not overtake a primary handshake frame that explicitly expects a reply.
-  const bool send_pending_first = !this->pending_messages_.empty() &&
+  const bool front_is_startup = !this->primary_tx_queue_.empty() &&
+      (this->primary_tx_queue_.front().message_type == MessageType::NODE_DISCOVERY ||
+       this->primary_tx_queue_.front().message_type == MessageType::SET_ADDRESS);
+  const bool send_pending_first = this->primary_state_ == PrimaryControllerState::ACTIVE &&
+      !this->pending_messages_.empty() && !front_is_startup &&
       (this->primary_tx_queue_.empty() || !this->primary_tx_queue_.front().expects_response);
+  if (this->primary_tx_queue_.empty() && !send_pending_first) {
+    return;
+  }
   if (send_pending_first) {
     const PendingMessage &message = this->pending_messages_.front();
     uint16_t command_id = 0;
@@ -505,6 +529,10 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
   }
   this->primary_inflight_ = std::move(this->primary_tx_queue_.front());
   this->primary_tx_queue_.pop();
+  if (this->primary_inflight_.message_type == MessageType::NODE_DISCOVERY) {
+    this->primary_discovery_queued_ = false;
+    this->primary_discovery_tx_at_ = now;
+  }
   const bool version_1 = this->primary_inflight_.subnet == Subnet::VERSION_1;
   const bool is_primary_dataflow = this->primary_inflight_.message_type == MessageType::NODE_DISCOVERY ||
                                   this->primary_inflight_.message_type == MessageType::SET_ADDRESS ||
@@ -515,6 +543,11 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
                           this->primary_inflight_.source_type, this->primary_inflight_.message_type,
                           PACKET_NUMBER(is_primary_dataflow, version_1), this->primary_inflight_.payload,
                           this->primary_inflight_.require_arbitration);
+  ESP_LOGI(TAG, "Primary TX queued msg=0x%02X dst=0x%02X src=0x%02X subnet=0x%02X",
+           static_cast<unsigned int>(this->primary_inflight_.message_type),
+           static_cast<unsigned int>(this->primary_inflight_.destination),
+           static_cast<unsigned int>(this->primary_inflight_.source),
+           static_cast<unsigned int>(this->primary_inflight_.subnet));
   this->primary_last_tx_at_ = now;
   this->primary_inflight_from_pending_ = false;
   if (this->primary_inflight_.expects_response) {
@@ -1157,6 +1190,7 @@ void Comfortnet::dump_config() {
                 mac_address_.mac[2], mac_address_.mac[3], mac_address_.mac[4], mac_address_.mac[5], mac_address_.mac[6],
                 mac_address_.mac[7]);
   ESP_LOGCONFIG(TAG, "  Device Type: %02x", static_cast<unsigned int>(device_type_));
+  ESP_LOGCONFIG(TAG, "  Primary Controller Mode: %s", this->primary_mode_ ? "enabled (experimental)" : "disabled");
 }
 
 uint16_t Comfortnet::calculate_crc_(const uint8_t *data, uint8_t data_len) {
@@ -1786,6 +1820,10 @@ void Comfortnet::loop() {
     if (now - this->last_read_time_ > delay) {
       if (this->available() > 0) {
         // Final check if line is busy
+        if (this->primary_mode_ && this->primary_inflight_.message_type == MessageType::NODE_DISCOVERY) {
+          this->primary_discovery_queued_ = false;
+          this->primary_started_at_ = now;
+        }
         message_queued_ = QueuedMessageType::NONE;
         slot_delay_ = 0;
         this->direct_poll_command_waiting_tx_ = false;
@@ -1800,6 +1838,12 @@ void Comfortnet::loop() {
         }
         this->write_array(tx_message_.data(), tx_message_.size());
         this->flush();
+        if (this->primary_mode_ && this->primary_inflight_.message_type == MessageType::NODE_DISCOVERY) {
+          this->primary_discovery_queued_ = false;
+          this->primary_discovery_sent_ = true;
+          this->primary_discovery_tx_at_ = now;
+          this->primary_discovery_attempts_++;
+        }
         if (this->flow_control_pin_ != nullptr) {
           this->flow_control_pin_->digital_write(false);
         }

@@ -385,14 +385,17 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   bool primary_started_{false};
   bool primary_conflict_{false};
   bool primary_furnace_discovered_{false};
+  bool primary_discovery_queued_{false};
   bool primary_discovery_sent_{false};
   bool primary_address_sent_{false};
+  uint8_t primary_discovery_attempts_{0};
   bool primary_waiting_response_{false};
   bool primary_inflight_from_pending_{false};
   PrimaryControllerState primary_state_{PrimaryControllerState::DISABLED};
   PrimaryTxFrame primary_inflight_{};
   MessageType primary_expected_response_{MessageType::REQUEST_TO_RECEIVE_RESPONSE};
   uint32_t primary_started_at_{0};
+  uint32_t primary_discovery_tx_at_{0};
   uint32_t primary_last_node_list_at_{0};
   uint32_t primary_last_r2r_at_{0};
   uint32_t primary_last_demand_at_{0};

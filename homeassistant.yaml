@@ -263,6 +263,9 @@ globals:
   - id: pid_cool_demand
     type: float
     initial_value: '0.0'
+  - id: dry_mode_was_active
+    type: bool
+    initial_value: 'false'
   # TemplateSelect does not expose a .state member to C++; mirror its selected
   # option here from set_action so the interval controller can read it safely.
   - id: furnace_override_mode
@@ -446,9 +449,9 @@ climate:
       kd_multiplier: 0.0
 
 interval:
-  # One supervisory pass per minute. ComfortNet demand commands are leases with
-  # a finite duration, so this loop refreshes them before expiration and sends
-  # zero demand when a mode or safety gate does not permit operation.
+  # One supervisory pass every 15 seconds. ComfortNet demand commands are leases
+  # with a finite duration, so this loop refreshes them before expiration and
+  # sends zero demand when a mode or safety gate does not permit operation.
   #
   # Control order:
   # 1. Validate hallway HA temperature against the Dallas return probe.
@@ -625,8 +628,13 @@ interval:
           // Refresh all three timed demands together. Zeroing inactive channels
           // prevents a previous heat/cool/dehumidification lease from lingering.
           id(comfortnet_id).furnace_set_fan_demand(0, fan_percent, 2);
-          id(comfortnet_id).furnace_set_demand(
-              comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent, 2);
+          // Send dehumidification while Dry is selected, and send one final
+          // zero on exit so a previous timed dehumidification lease is cleared.
+          if (dry_mode || id(dry_mode_was_active)) {
+            id(comfortnet_id).furnace_set_demand(
+                comfortnet::CommandType::DEHUMIDIFICATION_DEMAND, dehumidification_percent, 2);
+          }
+          id(dry_mode_was_active) = dry_mode;
           id(comfortnet_id).furnace_set_demand(
               comfortnet::CommandType::HEAT_DEMAND, heat_percent, 2);
           id(comfortnet_id).furnace_set_demand(
