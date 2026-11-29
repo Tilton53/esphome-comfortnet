@@ -239,8 +239,10 @@ not PID gains. No trial value is written to configuration or promoted.
 **Off by default.** The two configuration buttons, **Start PID Autotune**
 and **Stop PID Autotune**, are present even when Start is gated. Boot, API
 connect, and a restored thermostat mode or setpoint cannot start a trial.
-This configuration uses the local checkout's packages and external component;
-keep those sources alongside the YAML instead of mixing it with remote copies.
+Use [homeassistant-local.yaml](homeassistant-local.yaml) to test unpublished
+changes from the working tree. The Git-backed [homeassistant.yaml](homeassistant.yaml)
+can only fetch a published revision; keep the package and component on the
+same revision.
 
 - Leave `pid_autotune_fixed_open_heat_commissioned` at `false` on unreviewed
   equipment. Only a separately reviewed installation with fixed-open duct
@@ -258,6 +260,23 @@ keep those sources alongside the YAML instead of mixing it with remote copies.
   age; the return and supply limits are 35 s. A source that does not publish
   while its temperature is unchanged can make the trial abort. Do not change
   the mode, target, dampers or override while running.
+- **PID Autotune Start Status** is a Home Assistant diagnostic text sensor
+  showing the first blocking check, the attempt number, and whether a retry is
+  pending, rejected, canceled, or timed out. One Start press checks immediately,
+  then at 30-second slots through five minutes (at most 11 attempts). A late
+  final slot is skipped, not run after the deadline. Pressing Start again while
+  waiting does not add an attempt or extend the deadline. Waiting does not take
+  over furnace demand: normal supervision continues.
+- Retries recheck all prerequisites. Sensor delivery or disagreement, closed
+  damper placeholders, supply guard, proximity to target, and transient primary
+  authority, board status, faults, competing demand or non-idle conditions can
+  retry. An uncommissioned or non-primary configuration, latched coordinator
+  conflict, invalid mode or target, active/locked/recovering trial, disconnected
+  API at Start, and preference errors do not retry. **Stop PID Autotune**, a
+  mode, override or target change, or an observed native API client disconnect
+  cancels the pending request; restoring settings or reconnecting does not resume it.
+  Reboot also clears it. Once armed, the trial never retries automatically,
+  including after an abort or completion.
 - This is **furnace HEAT only**. Cool/Auto/Off are not alternate trial modes.
   Furnace Cool Actual is checked for inactivity; it does not establish outdoor
   unit control, actual compressor state, airflow, or anti-short-cycle timing.

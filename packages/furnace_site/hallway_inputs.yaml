@@ -83,7 +83,9 @@ api:
         data:
           entity_id: ${hallway_humidity_entity}
   on_client_disconnected:
-    - lambda: id(home_assistant_api_connected) = false;
+    - lambda: |-
+        id(home_assistant_api_connected) = false;
+        id(cancel_pending_pid_autotune).execute("Home Assistant/API disconnected");
     - script.execute:
         id: supervise_furnace
         full_pass: false

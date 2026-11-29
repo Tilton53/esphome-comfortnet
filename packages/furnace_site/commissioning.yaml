@@ -110,7 +110,10 @@ select:
       - lambda: |-
           id(furnace_override_mode) = x;
           ESP_LOGI("furnace_mode", "Operating override: %s", x.c_str());
-          if (x != "PID") manual_autotune::session().stop(manual_autotune::Record::MODE_CHANGE);
+          if (x != "PID") {
+            id(cancel_pending_pid_autotune).execute("operating override changed");
+            manual_autotune::session().stop(manual_autotune::Record::MODE_CHANGE);
+          }
       - script.execute:
           id: supervise_furnace
           full_pass: false

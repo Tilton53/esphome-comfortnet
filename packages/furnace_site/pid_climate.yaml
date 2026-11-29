@@ -45,6 +45,7 @@ climate:
           const auto &target = x.get_target_temperature();
           if ((mode && *mode != id(furnace_climate).mode) ||
               (target && *target != id(furnace_climate).target_temperature)) {
+            id(cancel_pending_pid_autotune).execute("thermostat mode or target changed");
             manual_autotune::session().stop(manual_autotune::Record::MODE_CHANGE);
           }
       - script.execute:
@@ -76,3 +77,8 @@ climate:
             corrected = climate::CLIMATE_ACTION_COOLING;
           }
           furnace_site::publish_action_if_changed(*id(furnace_climate), corrected);
+    on_state:
+      - lambda: |-
+          auto &window = manual_autotune::start_window();
+          if (window.pending() && !window.matches(x.mode == climate::CLIMATE_MODE_HEAT, x.target_temperature))
+            id(cancel_pending_pid_autotune).execute("thermostat mode or target changed");

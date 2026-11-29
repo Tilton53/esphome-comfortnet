@@ -66,36 +66,83 @@ script:
       stop_trial: bool
     then:
       - lambda: |-
+          using manual_autotune::StartGate;
+          using manual_autotune::StartWindow;
           auto &trial = manual_autotune::session();
-          if (start_trial || stop_trial || trial.owns_demands()) {
-            const uint32_t now = millis();
+          auto &window = manual_autotune::start_window();
+          const uint32_t now = millis();
+          auto next = StartWindow::Next::WAIT;
+          if (start_trial || stop_trial || window.pending()) {
+            const float target = id(furnace_climate).target_temperature;
+            if (stop_trial) {
+              id(cancel_pending_pid_autotune).execute("Stop pressed");
+              trial.stop(manual_autotune::Record::USER_STOP);
+            } else if (start_trial) {
+              // A duplicate press neither extends the window nor triggers an extra attempt.
+              if (window.request(now, target)) next = window.poll(now);
+            } else if (!id(home_assistant_api_connected)) {
+              id(cancel_pending_pid_autotune).execute("Home Assistant/API disconnected");
+            } else if (!window.matches(id(furnace_override_mode) == "PID" &&
+                       id(furnace_climate).mode == climate::CLIMATE_MODE_HEAT, target)) {
+              id(cancel_pending_pid_autotune).execute("mode or target changed");
+            } else {
+              next = window.poll(now);
+            }
+          }
+          // Keep the last blocker for a deadline miss; do not republish on waiting ticks.
+          static char detail[144];
+          auto publish_start = [&](const char *outcome, bool started) {
+            char message[192];
+            std::snprintf(message, sizeof(message), "Attempt %u/%u (%s): %s",
+                          window.attempts(), StartWindow::MAX_ATTEMPTS, outcome, detail);
+            if (started) ESP_LOGI("pid_trial", "%s", message);
+            else ESP_LOGW("pid_trial", "%s", message);
+            id(pid_autotune_start_status).publish_state(message);
+          };
+          if (next == StartWindow::Next::EXPIRED) publish_start("timed out; last blocker", false);
+          if (next == StartWindow::Next::ATTEMPT || trial.owns_demands()) {
             auto *cn = id(comfortnet_id);
             const auto &status = cn->primary_furnace_status();
             const float target = id(furnace_climate).target_temperature;
             const float hallway_f = id(buffered_hallway_temperature_f).state;
             const float return_f = id(dallas_return_temp).state * (9.0f / 5.0f) + 32.0f;
             const float supply_ceiling = id(max_supply_temp_c).state;
-            const bool open_requested = id(zone_1_damper).state && id(zone_2_damper).state &&
-                                        id(zone_3_damper).state && id(zone_4_damper).state;
+            const auto mode = id(furnace_climate).mode;
+            const manual_autotune::StartDetails details{
+                {id(hallway_temperature_f).has_state(), id(trial_hallway_valid), now - id(trial_hallway_at), hallway_f},
+                {id(dallas_return_temp).has_state(), id(trial_return_valid), now - id(trial_return_at), return_f},
+                id(max_hallway_return_delta_f).state,
+                (!id(zone_1_damper).state ? 1U : 0U) | (!id(zone_2_damper).state ? 2U : 0U) |
+                (!id(zone_3_damper).state ? 4U : 0U) | (!id(zone_4_damper).state ? 8U : 0U),
+                supply_heat_guard::dallas_supply().status(now, supply_ceiling), status.valid, now - status.at,
+                id(furnace_override_mode).c_str(), mode == climate::CLIMATE_MODE_HEAT ? "HEAT" :
+                    (mode == climate::CLIMATE_MODE_COOL ? "COOL" : (mode == climate::CLIMATE_MODE_OFF ? "OFF" : "other")),
+                static_cast<float>(${pid_visual_min_temperature}), static_cast<float>(${pid_visual_max_temperature}),
+                id(dry_demand_was_queued)};
             const manual_autotune::Inputs in{
                 now, status.sequence, id(thermal_temperature_deliveries),
-                id(furnace_override_mode) == "PID" && id(furnace_climate).mode == climate::CLIMATE_MODE_HEAT &&
+                id(furnace_override_mode) == "PID" && mode == climate::CLIMATE_MODE_HEAT &&
                     std::isfinite(target) && target >= ${pid_visual_min_temperature} && target <= ${pid_visual_max_temperature},
-                id(home_assistant_api_connected) && id(trial_hallway_valid) && id(trial_return_valid) &&
-                    now - id(trial_hallway_at) < 60000 && now - id(trial_return_at) < 35000 &&
-                    std::isfinite(hallway_f) && std::isfinite(return_f) &&
-                    fabsf(hallway_f - return_f) <= id(max_hallway_return_delta_f).state && open_requested,
-                supply_heat_guard::dallas_supply().status(now, supply_ceiling) == supply_heat_guard::Status::OK,
-                cn->primary_active() && status.valid && now - status.at < 25000,
+                details.process_ready(id(home_assistant_api_connected)),
+                details.supply == supply_heat_guard::Status::OK,
+                cn->primary_active() && status.valid && details.board_age < manual_autotune::BOARD_MAX_AGE_MS,
                 status.fault, status.competing,
                 id(trial_nominal_idle) && !id(dry_demand_was_queued),
-                target, hallway_f, status.heat_actual, status.heat_requested, status.cool_actual};
-            if (start_trial) {
-              const char *error = trial.start(in, ${pid_autotune_fixed_open_heat_commissioned});
-              if (error) ESP_LOGW("pid_trial", "Start rejected: %s", error);
-              else ESP_LOGI("pid_trial", "Manual HEAT trial armed; baseline PID gains will not change");
+                target, hallway_f, status.heat_actual, status.heat_requested, status.cool_actual,
+                id(home_assistant_api_connected), ${comfortnet_primary_mode}, cn->primary_active(), cn->primary_conflict()};
+            if (next == StartWindow::Next::ATTEMPT) {
+              const auto gate = trial.start(in, ${pid_autotune_fixed_open_heat_commissioned});
+              window.finish_attempt(gate);
+              details.describe(gate, in, detail, sizeof(detail));
+              publish_start(gate == StartGate::NONE ? "started" : window.pending() ? "retry pending" :
+                            manual_autotune::retryable(gate) ? "timed out" : "rejected; no retry", gate == StartGate::NONE);
+              if (window.pending()) {
+                // Wake at the next absolute slot even if it falls between 250 ms passes.
+                App.scheduler.set_timeout(cn, "pid_start_retry", window.delay_until_next(millis()), [] {
+                  if (manual_autotune::start_window().pending()) id(supervise_furnace).execute(false, false, false);
+                });
+              }
             }
-            if (stop_trial) trial.stop(manual_autotune::Record::USER_STOP);
             if (trial.owns_demands()) {
               cn->set_trial_demand_guard(true);
               const int heat_pct = trial.poll(in, full_pass);

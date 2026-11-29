@@ -48,7 +48,7 @@ def main():
 
         for case in (
             "abort", "shutdown", "interrupt", "lost-bus", "mode", "target", "stale-input", "fault",
-            "competing", "supply", "near-target", "no-actual", "timeout", "crossing",
+            "competing", "supply", "near-target", "no-actual", "timeout", "crossing", "start-window", "start-diagnostics",
         ):
             manual_env = {**env, "ESPHOME_PREFDIR": str(root / f"prefs-{case}")}
             subprocess.run(programs, env={**manual_env, "AUTOTUNE_CASE": f"manual-{case}"}, check=True, timeout=10)

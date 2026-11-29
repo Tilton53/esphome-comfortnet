@@ -8,7 +8,9 @@ esphome:
   on_shutdown:
     priority: 700
     then:
-      - lambda: manual_autotune::session().shutdown();
+      - lambda: |-
+          manual_autotune::start_window().cancel();
+          manual_autotune::session().shutdown();
       - script.execute:
           id: supervise_furnace
           full_pass: false
@@ -34,6 +36,26 @@ globals:
   - id: home_assistant_api_connected
     type: bool
     initial_value: 'false'
+
+text_sensor:
+  - platform: template
+    id: pid_autotune_start_status
+    name: "PID Autotune Start Status"
+    entity_category: diagnostic
+    update_interval: never
+
+script:
+  - id: cancel_pending_pid_autotune
+    parameters:
+      why: string
+    then:
+      - lambda: |-
+          auto &window = manual_autotune::start_window();
+          if (!window.cancel()) return;
+          char message[192];
+          std::snprintf(message, sizeof(message), "Canceled after attempt %u: %s", window.attempts(), why.c_str());
+          ESP_LOGW("pid_trial", "%s", message);
+          id(pid_autotune_start_status).publish_state(message);
 
 button:
   - platform: template

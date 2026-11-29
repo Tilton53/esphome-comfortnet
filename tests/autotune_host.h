@@ -108,8 +108,96 @@ void restore(pid::PIDClimate &pid) {
   require(baseline(pid), "baseline getter readback");
 }
 
+void manual_start_window() {
+  using namespace manual_autotune;
+  using Next = StartWindow::Next;
+  StartWindow window;
+  constexpr uint32_t press = UINT32_MAX - 15000;
+  require(window.poll(press) == Next::WAIT && window.request(press, 20), "boot has no request; explicit press");
+  for (unsigned slot = 0; slot < StartWindow::MAX_ATTEMPTS; ++slot) {
+    const uint32_t now = press + slot * StartWindow::PERIOD_MS;
+    if (slot != 0)
+      require(window.poll(now - 1) == Next::WAIT && window.delay_until_next(now - 1) == 1, "no early retry");
+    require(window.poll(now) == Next::ATTEMPT && window.attempts() == slot + 1, "absolute slot across rollover");
+    window.finish_attempt(StartGate::NEAR_TARGET);
+    require(window.poll(now) == Next::WAIT, "one attempt per slot");
+    if (slot == 0) require(!window.request(now + 10000, 23) && window.matches(true, 20), "duplicate cannot extend or retarget");
+  }
+  require(!window.pending(), "eleventh rejection closes window");
+  require(window.request(press, 20) && window.poll(press) == Next::ATTEMPT, "new deliberate press");
+  window.finish_attempt(StartGate::PROCESS);
+  require(window.poll(press + 63000) == Next::ATTEMPT && window.attempts() == 2, "skip missed slots");
+  window.finish_attempt(StartGate::SUPPLY);
+  require(window.poll(press + 63001) == Next::WAIT, "no catch-up burst");
+  require(window.poll(press + 300001) == Next::EXPIRED && window.poll(press + 330000) == Next::WAIT,
+          "final slot missed: no late start");
+  require(window.request(press, 20) && window.poll(press) == Next::ATTEMPT, "start cancellation case");
+  window.finish_attempt(StartGate::BOARD_BUSY);
+  require(!window.matches(false, 20) && !window.matches(true, 21) && window.matches(true, 20), "mode/target capture");
+  require(window.cancel() && !window.cancel() && window.poll(press + 30000) == Next::WAIT, "cancellation survives reconnect or restored settings");
+  for (auto gate : {StartGate::NONE, StartGate::NOT_COMMISSIONED, StartGate::ACTIVE, StartGate::RECOVERY,
+                    StartGate::REBOOT_LOCK, StartGate::NOT_PRIMARY, StartGate::PRIMARY_CONFLICT, StartGate::MODE_TARGET,
+                    StartGate::API_DISCONNECTED, StartGate::PREFERENCES, StartGate::MARKER_WRITE}) {
+    require(window.request(press, 20) && window.poll(press) == Next::ATTEMPT, "new intent for terminal outcome");
+    window.finish_attempt(gate);
+    require(!window.pending() && window.poll(press + 30000) == Next::WAIT, "success or terminal gate never retries");
+  }
+}
+
+void manual_start_diagnostics() {
+  using namespace manual_autotune;
+  using Status = supply_heat_guard::Status;
+  const StartDetails good{{true, true, 0, 65}, {true, true, 0, 64}, 5, 0, Status::OK, true, 0,
+                          "PID", "HEAT", 10, 32, false};
+  auto checks = good;
+  Inputs in{100, 1, 1, true, true, true, true, false, false, true, 20, 67.8f, 0, 0, 0};
+  const auto expect = [&](StartGate gate, std::string_view text) {
+    char message[144];
+    checks.describe(gate, in, message, sizeof(message));
+    require(std::string_view(message).find(text) != std::string_view::npos, message);
+  };
+  const auto process = [&](std::string_view text) {
+    require(!checks.process_ready(true), "process rejection preserves gate");
+    expect(StartGate::PROCESS, text);
+    checks = good;
+  };
+  require(good.process_ready(true) && !good.process_ready(false), "existing API/sensor gate");
+  checks.hallway.seen = false; process("HA hallway absent");
+  checks.hallway.valid = false; process("HA hallway invalid");
+  checks.hallway.age = 59999; require(checks.process_ready(true), "hallway below freshness limit");
+  checks.hallway.age = 60000; process("HA hallway stale (60.0 s; must be < 60 s)");
+  checks.return_air.seen = false; process("Dallas return absent");
+  checks.return_air.value = NAN; process("Dallas return invalid");
+  checks.return_air.age = 34999; require(checks.process_ready(true), "return below freshness limit");
+  checks.return_air.age = 35000; process("Dallas return stale (35.0 s; must be < 35 s)");
+  checks.return_air.value = 60; require(checks.process_ready(true), "exact delta passes");
+  checks.return_air.value = 59; process("delta 6.00 °F, limit 5.00 °F");
+  checks.delta_limit_f = NAN; process("invalid limit");
+  checks.closed_dampers = 15; process("(not position proof): zone_1_damper zone_2_damper zone_3_damper zone_4_damper");
+  for (auto supply : {Status::MISSING, Status::INVALID, Status::STALE, Status::INVALID_CEILING, Status::LIMIT, Status::DERATING}) {
+    checks.supply = supply;
+    expect(StartGate::SUPPLY, std::string("Dallas supply guard: ") + supply_heat_guard::reason(supply));
+  }
+  expect(StartGate::NEAR_TARGET, "hallway 67.80 °F, trial cutoff 67.80 °F");
+  expect(StartGate::MODE_TARGET, "override=PID, mode=HEAT, target=20.00 C (10.00..32.00 C)");
+  expect(StartGate::API_DISCONNECTED, "Home Assistant/API disconnected");
+  expect(StartGate::AUTHORITY, "primary authority not active");
+  checks.board_valid = false; expect(StartGate::BOARD_STATUS, "No valid primary furnace board status");
+  checks.board_valid = true; checks.board_age = 25000; expect(StartGate::BOARD_STATUS, "25.0 s; must be < 25 s");
+  expect(StartGate::BOARD_FAULT, "reports a fault");
+  expect(StartGate::COMPETING, "competing demand or actual");
+  expect(StartGate::BOARD_BUSY, "Board not idle");
+  expect(StartGate::LOCAL_BUSY, "not confirmed idle");
+  checks.dry_queued = true; expect(StartGate::LOCAL_BUSY, "Local Dry demand queued");
+  expect(StartGate::REBOOT_LOCK, "Restart ESP required");
+  expect(StartGate::PREFERENCES, "preferences unavailable");
+  expect(StartGate::MARKER_WRITE, "save, sync or verify");
+}
+
 void manual(std::string_view test, pid::PIDClimate &heat, pid::PIDClimate &cool) {
   using namespace manual_autotune;
+  if (test == "manual-start-window") return manual_start_window();
+  if (test == "manual-start-diagnostics") return manual_start_diagnostics();
   auto marker = global_preferences->make_preference<uint8_t>(RECORD_KEY, true);
   const auto recorded = [&] {
     uint8_t raw = 0;
@@ -124,7 +212,7 @@ void manual(std::string_view test, pid::PIDClimate &heat, pid::PIDClimate &cool)
     const auto expected = test.ends_with("abort") ? Record::USER_STOP :
         (test.ends_with("shutdown") ? Record::GRACEFUL_REBOOT : Record::RUNNING);
     require(recorded() == expected && trial.owns_demands(), "persisted reason and recovery latch");
-    require(trial.start(in, true) && trial.poll(in, true) == 0, "cannot start from boot recovery");
+    require(trial.start(in, true) == StartGate::RECOVERY && trial.poll(in, true) == 0, "cannot start from boot recovery");
     trial.after_recovery_zero(in, true);
     trial.after_recovery_zero(in, true);
     require(trial.owns_demands(), "cached zero rejected");
@@ -143,22 +231,42 @@ void manual(std::string_view test, pid::PIDClimate &heat, pid::PIDClimate &cool)
             "fresh board zero clears record without arming");
     return;
   }
-  require(!trial.owns_demands() && trial.start(in, false) && recorded() == Record::CLEAR,
+  require(!trial.owns_demands() && trial.start(in, false) == StartGate::NOT_COMMISSIONED && recorded() == Record::CLEAR,
           "healthy default disabled without a write");
-  const auto blocked = [&](Inputs bad) { require(trial.start(bad, true) && !trial.active(), "start gate refused"); };
+  const auto blocked = [&](Inputs bad, StartGate gate) {
+    require(trial.start(bad, true) == gate && !trial.active() && recorded() == Record::CLEAR, "start gate refused without write");
+  };
+  Trial uninitialized;
+  require(uninitialized.start(in, true) == StartGate::PREFERENCES, "no preferences: fail closed");
   auto bad = in;
-  bad.heat_mode = false; blocked(bad);
-  bad = in; bad.board_fresh = false; blocked(bad);
-  bad = in; bad.heat_actual = 1; blocked(bad);
-  bad = in; bad.cool_actual = 1; blocked(bad);
-  bad = in; bad.fault = true; blocked(bad);
-  bad = in; bad.competing = true; blocked(bad);
-  bad = in; bad.local_idle = false; blocked(bad);
-  bad = in; bad.target_c = NAN; blocked(bad);
-  bad = in; bad.supply_ok = false; blocked(bad);
-  bad = in; bad.sensors_ok = false; blocked(bad);
-  require(trial.start(in, true) == nullptr && recorded() == Record::RUNNING, "marker before first command");
-  require(trial.start(in, true) && trial.poll(in, false) == 0, "no duplicate or output before full pass");
+  bad.heat_mode = false; blocked(bad, StartGate::MODE_TARGET);
+  bad = in; bad.target_c = NAN; blocked(bad, StartGate::MODE_TARGET);
+  bad = in; bad.primary_configured = false; blocked(bad, StartGate::NOT_PRIMARY);
+  bad = in; bad.primary_conflict = true; blocked(bad, StartGate::PRIMARY_CONFLICT);
+  bad = in; bad.api_connected = false; blocked(bad, StartGate::API_DISCONNECTED);
+  bad = in; bad.primary_authority = false; blocked(bad, StartGate::AUTHORITY);
+  bad = in; bad.board_fresh = false; blocked(bad, StartGate::BOARD_STATUS);
+  bad = in; bad.heat_actual = 1; blocked(bad, StartGate::BOARD_BUSY);
+  bad = in; bad.cool_actual = 1; blocked(bad, StartGate::BOARD_BUSY);
+  bad = in; bad.heat_requested = 1; blocked(bad, StartGate::BOARD_BUSY);
+  bad = in; bad.fault = true; blocked(bad, StartGate::BOARD_FAULT);
+  bad = in; bad.competing = true; blocked(bad, StartGate::COMPETING);
+  bad = in; bad.local_idle = false; blocked(bad, StartGate::LOCAL_BUSY);
+  bad = in; bad.supply_ok = false; blocked(bad, StartGate::SUPPLY);
+  bad = in; bad.hallway_f = in.relay_cutoff_f(); blocked(bad, StartGate::NEAR_TARGET);
+  StartWindow window;
+  require(window.request(in.now, in.target_c) && window.poll(in.now) == StartWindow::Next::ATTEMPT, "immediate preflight");
+  bad = in; bad.sensors_ok = false;
+  const auto rejected = trial.start(bad, true);
+  window.finish_attempt(rejected);
+  require(rejected == StartGate::PROCESS && window.pending() && !trial.owns_demands() && recorded() == Record::CLEAR,
+          "waiting for data neither owns demand nor writes a marker");
+  in.now += StartWindow::PERIOD_MS;
+  require(window.poll(in.now) == StartWindow::Next::ATTEMPT, "retry with refreshed inputs");
+  const auto started = trial.start(in, true);
+  window.finish_attempt(started);
+  require(started == StartGate::NONE && !window.pending() && recorded() == Record::RUNNING, "success consumes request before first command");
+  require(trial.start(in, true) == StartGate::ACTIVE && trial.poll(in, false) == 0, "no duplicate or output before full pass");
   require(trial.poll(in, true) == RELAY_PCT, "standalone relay reaches capped output on supervisor pass");
   if (test == "manual-interrupt") return;
   if (test == "manual-crossing") {
@@ -199,6 +307,7 @@ void manual(std::string_view test, pid::PIDClimate &heat, pid::PIDClimate &cool)
   require(expected != Record::CLEAR && trial.poll(in, false) == 0 && recorded() == expected,
           "fault forces zero and records reason even between full passes");
   require(!trial.active() && trial.owns_demands(), "normal PID stays locked until reboot");
+  require(trial.start(in, true) == StartGate::REBOOT_LOCK && !window.pending(), "abort does not resurrect pending start");
   require(baseline(heat) && baseline(cool), "standalone tuner never alters main PID baseline");
 }
 

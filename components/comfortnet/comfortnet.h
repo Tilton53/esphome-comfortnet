@@ -179,6 +179,7 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   void set_ct_version(uint8_t version) { ct_version_ = version; }
   void set_primary_mode(bool enabled) { primary_mode_ = enabled; }
   bool primary_active() const { return primary_state_ == PrimaryControllerState::ACTIVE && !primary_conflict_; }
+  bool primary_conflict() const { return primary_conflict_; }
   const FurnaceStatus &primary_furnace_status() const { return primary_furnace_status_; }
   void set_trial_demand_guard(bool enabled) { trial_demand_guard_ = enabled; }
   void set_flow_control_pin(esphome::GPIOPin *flow_control_pin) { this->flow_control_pin_ = flow_control_pin; }
