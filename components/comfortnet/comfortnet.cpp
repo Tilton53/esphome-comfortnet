@@ -392,20 +392,44 @@ void Comfortnet::primary_schedule_demands_() {
              static_cast<unsigned int>(this->primary_tx_queue_.size() + this->pending_messages_.size()));
     return;
   }
-  // A two-minute demand lease is refreshed every three seconds. The 0x20
-  // duration byte is minutes<<4; the final byte is percent in half-percent units.
-  constexpr int32_t lease_minutes = 2;
-  const uint8_t duration = 0xF0;  // Maximum demand hold duration so lease never expires between refreshes
-  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::HEAT_DEMAND,
-                               {duration, static_cast<uint8_t>(this->primary_heat_demand_percent_ * 2)});
-  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::COOL_DEMAND,
-                               {duration, static_cast<uint8_t>(this->primary_cool_demand_percent_ * 2)});
-  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::AUX_HEAT_DEMAND,
-                               {duration, static_cast<uint8_t>(this->primary_aux_heat_demand_percent_ * 2)});
-  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::FAN_DEMAND,
-                               {duration, static_cast<uint8_t>(this->primary_fan_mode_),
-                                static_cast<uint8_t>(this->primary_fan_demand_percent_ * 2)});
+
+  static int32_t last_sent_cool = -1;
+  static int32_t last_sent_aux = -1;
+  static int32_t last_sent_fan_pct = -1;
+  static int32_t last_sent_fan_mode = -1;
+
+  // Use maximum hold duration (0xF0) so the demand lease never expires between
+  // refreshes. Only transmit inactive channels once when transitioning to 0%
+  // so a 0% Cool Demand frame does not clear an active Heat Demand on Goodman boards.
+  const uint8_t duration = 0xF0;
+
+  if (this->primary_heat_demand_percent_ > 0 || this->primary_cool_demand_percent_ == 0) {
+    this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::HEAT_DEMAND,
+                                 {duration, static_cast<uint8_t>(this->primary_heat_demand_percent_ * 2)});
+  }
+
+  if (this->primary_cool_demand_percent_ > 0 || last_sent_cool > 0) {
+    this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::COOL_DEMAND,
+                                 {duration, static_cast<uint8_t>(this->primary_cool_demand_percent_ * 2)});
+    last_sent_cool = this->primary_cool_demand_percent_;
+  }
+
+  if (this->primary_aux_heat_demand_percent_ > 0 || last_sent_aux > 0) {
+    this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::AUX_HEAT_DEMAND,
+                                 {duration, static_cast<uint8_t>(this->primary_aux_heat_demand_percent_ * 2)});
+    last_sent_aux = this->primary_aux_heat_demand_percent_;
+  }
+
+  if (this->primary_fan_demand_percent_ > 0 || this->primary_fan_mode_ != 0 ||
+      last_sent_fan_pct > 0 || last_sent_fan_mode > 0) {
+    this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::FAN_DEMAND,
+                                 {duration, static_cast<uint8_t>(this->primary_fan_mode_),
+                                  static_cast<uint8_t>(this->primary_fan_demand_percent_ * 2)});
+    last_sent_fan_pct = this->primary_fan_demand_percent_;
+    last_sent_fan_mode = this->primary_fan_mode_;
+  }
 }
+
 
 void Comfortnet::primary_loop_(uint32_t now) {
   if (!this->primary_started_ || this->primary_conflict_) {
