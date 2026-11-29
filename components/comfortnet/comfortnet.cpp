@@ -372,17 +372,11 @@ void Comfortnet::queue_primary_command_(NodeType target_type, CommandType comman
 }
 
 std::vector<uint8_t> Comfortnet::build_primary_node_list_() const {
-  // Experimental Goodman profile per the supplied capture interpretation:
-  // consecutive [subnet, node-address] pairs, padded to 16 bytes.
   std::vector<uint8_t> payload(16, 0x00);
-  payload[0] = static_cast<uint8_t>(GOODMAN_PRIMARY_SUBNET);
-  payload[1] = static_cast<uint8_t>(GOODMAN_THERMOSTAT_ADDRESS);
-  if (this->primary_furnace_discovered_ || this->primary_state_ == PrimaryControllerState::ADVERTISING_UNCONFIRMED ||
-      this->primary_state_ == PrimaryControllerState::ADMITTING_FURNACE ||
-      this->primary_state_ == PrimaryControllerState::ACTIVE) {
-    payload[2] = static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET);
-    payload[3] = static_cast<uint8_t>(this->primary_furnace_address_);
-  }
+  // Index = Node Address on Subnet 0x02; Value = NodeType
+  payload[0] = 0x00;
+  payload[static_cast<uint8_t>(this->primary_furnace_address_)] =
+      static_cast<uint8_t>(NodeType::GAS_FURNACE);  // 0x02 at Addr 0x01
   return payload;
 }
 
@@ -627,6 +621,23 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
              static_cast<unsigned int>(message.packet_type), command_id,
              static_cast<unsigned int>(message.send_param_1),
              static_cast<unsigned int>(this->pending_messages_.size()));
+
+    const bool is_furnace_cmd = message.packet_type == MessageType::SET_CONTROL_COMMAND &&
+        message.send_method == SendMethod::NODE_TYPE &&
+        message.send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE);
+
+    if (is_furnace_cmd) {
+      // ClimateTalk 2.0 Thermostat-to-Furnace demand broadcast (Subnet 0x02, Method 0x02, Target Type 0x02)
+      this->transmit_message_(NodeAddress::BROADCAST, GOODMAN_THERMOSTAT_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
+                              SendMethod::NODE_TYPE, static_cast<uint8_t>(NodeType::GAS_FURNACE), 0,
+                              this->device_type_, message.packet_type, GOODMAN_APPLICATION_PACKET_NUMBER,
+                              message.payload);
+      this->pending_messages_.pop();
+      this->publish_pending_message_count_();
+      this->primary_last_tx_at_ = now;
+      return;
+    }
+
     const bool direct_furnace = message.send_method == SendMethod::NODE_TYPE &&
         message.send_param_1 == static_cast<uint8_t>(NodeType::GAS_FURNACE);
     this->transmit_message_(direct_furnace ? this->primary_furnace_address_ : NodeAddress::COORDINATOR,
@@ -641,6 +652,7 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
     this->primary_last_tx_at_ = now;
     return;
   }
+
   this->primary_inflight_ = std::move(this->primary_tx_queue_.front());
   this->primary_tx_queue_.pop();
   this->transmit_message_(this->primary_inflight_.destination, this->primary_inflight_.source,
