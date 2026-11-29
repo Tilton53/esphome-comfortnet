@@ -51,6 +51,7 @@ static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
 static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
 static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
 static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
+static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 250;
 static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
 static const uint8_t PRIMARY_REBIND_MIN_NODE_LISTS = 4;
 static const uint8_t PRIMARY_REBIND_MAX_PROBES = 4;  // Initial probe plus three retries.
@@ -268,6 +269,8 @@ void Comfortnet::primary_setup_(uint32_t now) {
   this->primary_started_at_ = now;
   this->primary_last_node_list_at_ = now;
   this->primary_node_list_tx_count_ = 0;
+  this->primary_r2r_due_ = false;
+  this->primary_r2r_rx_window_ = false;
   this->primary_last_demand_at_ = now;
   this->primary_last_status_at_ = now;
   this->primary_last_tx_at_ = now;
@@ -482,10 +485,7 @@ void Comfortnet::primary_loop_(uint32_t now) {
   }
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
-    this->primary_last_r2r_at_ = now;
-    // Send the empty R2R request from the thermostat address.
-    this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET, SendMethod::NO_ROUTE, 0, 0,
-                               MessageType::REQUEST_TO_RECEIVE_RESPONSE, {}, false, false, GOODMAN_THERMOSTAT_ADDRESS);
+    this->primary_r2r_due_ = true;
   }
   if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
       now - this->primary_last_demand_at_ >= PRIMARY_DEMAND_INTERVAL_MS) {
@@ -549,10 +549,13 @@ void Comfortnet::primary_loop_(uint32_t now) {
 }
 
 void Comfortnet::primary_transmit_next_(uint32_t now) {
-  if (this->message_queued_ != QueuedMessageType::NONE || this->primary_waiting_response_ ||
-      (this->primary_tx_queue_.empty() && this->pending_messages_.empty())) {
+  if (this->message_queued_ != QueuedMessageType::NONE || this->primary_waiting_response_) {
     return;
   }
+  if (this->primary_r2r_rx_window_ && now - this->primary_last_r2r_at_ < PRIMARY_R2R_RX_WINDOW_MS) {
+    return;
+  }
+  this->primary_r2r_rx_window_ = false;
   // Climate/API calls can arrive during primary startup. Do not route MDI
   // commands until discovery and the furnace address-assignment ACK complete;
   // only primary startup/control-network frames are eligible before ACTIVE.
@@ -560,6 +563,14 @@ void Comfortnet::primary_transmit_next_(uint32_t now) {
     return;
   }
   if (now - this->last_read_time_ < PRIMARY_MINIMUM_SLOT_DELAY_MS || this->available() > 0) {
+    return;
+  }
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE && this->primary_r2r_due_) {
+    // The experimental Goodman grant uses literal packet byte 0x00, not
+    // PACKET_NUMBER(true, false), which sets bit 0x80 in this component.
+    this->transmit_message_(this->primary_furnace_address_, GOODMAN_THERMOSTAT_ADDRESS, GOODMAN_EQUIPMENT_SUBNET,
+                            SendMethod::NO_ROUTE, 0, 0, this->device_type_, MessageType::REQUEST_TO_RECEIVE_RESPONSE,
+                            0x00, std::vector<uint8_t>{});
     return;
   }
   // Pending demand/poll transactions must not overtake an assignment or
@@ -676,12 +687,15 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
       method == SendMethod::NO_ROUTE && source_type == NodeType::GAS_FURNACE;
   // A direct dataflow ACK carries one ACK byte, then MAC and session ID.
   // It acknowledges the request; it is not the application's response data.
-  const bool direct_dataflow_ack = direct_furnace_reply && PACKET_IS_DATAFLOW(packet_number) &&
+  const bool dataflow_ack = PACKET_IS_DATAFLOW(packet_number) &&
       payload_len == 1 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE && payload[ACK_POS] == R2R_ACK;
+  const bool direct_dataflow_ack = direct_furnace_reply && dataflow_ack;
   const bool valid_identification = confirming_existing && direct_furnace_reply &&
       ((message_type == MessageType::GET_IDENTIFICATION_RESPONSE && payload_len > 0) ||
        (message_type == MessageType::GET_IDENTIFICATION && direct_dataflow_ack));
-  const bool valid_node_list_reply = message_type == MessageType::SET_NETWORK_NODE_LIST_RESPONSE &&
+  const bool node_list_dataflow_ack = message_type == MessageType::SET_NETWORK_NODE_LIST && dataflow_ack;
+  const bool valid_node_list_reply =
+      (message_type == MessageType::SET_NETWORK_NODE_LIST_RESPONSE || node_list_dataflow_ack) &&
       this->primary_waiting_response_ &&
       this->primary_expected_response_ == MessageType::SET_NETWORK_NODE_LIST_RESPONSE &&
       destination == GOODMAN_PRIMARY_ADDRESS && assigned_header && method == SendMethod::NO_ROUTE &&
@@ -689,6 +703,11 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
   if (valid_node_list_reply) {
     this->primary_waiting_response_ = false;
     this->primary_last_node_list_ack_at_ = now;
+    if (node_list_dataflow_ack) {
+      std::memcpy(this->primary_furnace_mac_.mac, payload + 1, MAC_ADDRESS_SIZE);
+      std::memcpy(this->primary_furnace_session_.sessionid, payload + 1 + MAC_ADDRESS_SIZE, SESSION_ID_SIZE);
+      this->node_mac_list_[static_cast<uint8_t>(source)] = this->primary_furnace_mac_;
+    }
     if (advertising || this->primary_state_ == PrimaryControllerState::ADMITTING_FURNACE) {
       this->node_list_[static_cast<uint8_t>(this->primary_furnace_address_)] = NodeType::GAS_FURNACE;
       this->node_list_size_ = 2;
@@ -699,7 +718,8 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
       this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
       this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_CONFIGURATION, {});
       this->primary_publish_network_status_(true);
-      ESP_LOGI(TAG, "Primary RX matching 0x94: furnace node list acknowledged; HVAC bus ready");
+      ESP_LOGI(TAG, "Primary RX %s: furnace node list acknowledged; HVAC bus ready",
+               node_list_dataflow_ack ? "direct 0x14 ACK" : "0x94");
     }
     return;
   }
@@ -718,7 +738,7 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
         this->node_mac_list_[static_cast<uint8_t>(this->primary_furnace_address_)] = this->primary_furnace_mac_;
       }
     }
-    ESP_LOGI(TAG, "Primary RX %s: furnace reachable; awaiting unicast node-list response 0x94",
+    ESP_LOGI(TAG, "Primary RX %s: furnace reachable; awaiting unicast node-list acknowledgement",
              !valid_identification ? "SET_ADDRESS_RESPONSE (0xFA)" :
              (message_type == MessageType::GET_IDENTIFICATION ? "direct GET_IDENTIFICATION ACK (0x0E)" :
                                                                "GET_IDENTIFICATION_RESPONSE (0x8E)"));
@@ -747,6 +767,15 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     }
     this->primary_waiting_response_ = false;
     this->primary_response_attempts_ = 0;
+    if (matching_direct_ack && (request_type == MessageType::GET_STATUS ||
+                               request_type == MessageType::GET_CONFIGURATION ||
+                               request_type == MessageType::GET_IDENTIFICATION ||
+                               request_type == MessageType::GET_SENSOR_DATA ||
+                               request_type == MessageType::GET_USER_MENU)) {
+      this->primary_r2r_due_ = true;
+      ESP_LOGD(TAG, "Primary direct read 0x%02X acknowledged; scheduling an R2R receive slot",
+               static_cast<unsigned int>(request_type));
+    }
     if (pending != nullptr) {
       ESP_LOGI(TAG, "Primary-mode response 0x%02X completed queued request 0x%02X",
                static_cast<unsigned int>(message_type),
@@ -1374,6 +1403,12 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
   uint8_t payload_len = data[PAYLOAD_LENGTH_POS];
   // Packet data with len=payload_len
   const uint8_t *payload = data + PACKET_HEADER_SIZE;
+  const bool primary_furnace_rx = !is_tx && this->primary_mode_ &&
+      src_adr == this->primary_furnace_address_ && dst_adr == GOODMAN_THERMOSTAT_ADDRESS &&
+      subnet == GOODMAN_EQUIPMENT_SUBNET && send_method == SendMethod::NO_ROUTE && source_node_type == NodeType::GAS_FURNACE;
+  const bool primary_ack_envelope = primary_furnace_rx && PACKET_IS_DATAFLOW(packet_number) &&
+      payload_len == 1 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE &&
+      (payload[ACK_POS] == R2R_ACK || payload[ACK_POS] == R2R_NACK);
 
   // Checksum validation by reading last 2 bytes after the data
   uint16_t crc = (data[PACKET_HEADER_SIZE + payload_len] << 8) | data[PACKET_HEADER_SIZE + payload_len + 1];
@@ -1430,7 +1465,7 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
       }
     }
   }
-  if (!is_tx && message_type == MessageType::GET_USER_MENU_RESPONSE) {
+  if (!is_tx && !primary_ack_envelope && message_type == MessageType::GET_USER_MENU_RESPONSE) {
     if (payload_len < USER_MENU_REQUEST_SIZE) {
       this->last_user_menu_response_valid_ = false;
       const std::string response_hex = format_hex_pretty_(payload, payload_len);
@@ -1834,7 +1869,11 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
       this->node_mac_list_[static_cast<uint8_t>(src_adr)].mac[i] = payload[i + 1];  // Copy MAC to list
     }
   }
-  if (message_type == MessageType::SET_CONTROL_COMMAND || message_type == MessageType::SET_CONTROL_COMMAND_RESPONSE) {
+  if (!primary_ack_envelope &&
+      (message_type == MessageType::SET_CONTROL_COMMAND || message_type == MessageType::SET_CONTROL_COMMAND_RESPONSE)) {
+    if (payload_len < CONTROL_CMD_SIZE) {
+      return;
+    }
     if (message_type == MessageType::SET_CONTROL_COMMAND_RESPONSE && payload_len <= CONTROL_CMD_SIZE) {
       return;  // This is just an ACK, so we can't get any useful data from it
     }
@@ -1848,7 +1887,8 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
         message_type == MessageType::SET_CONTROL_COMMAND ? get_node_type_(dst_adr) : source_node_type,
         get_node_mac_(message_type == MessageType::SET_CONTROL_COMMAND ? dst_adr : src_adr), command_type,
         message_type == MessageType::SET_CONTROL_COMMAND_RESPONSE, cmd_payload, cmd_payload_len});
-  } else if (!PACKET_IS_DATAFLOW(packet_number) && (message_type == MessageType::GET_STATUS_RESPONSE ||
+  } else if ((!PACKET_IS_DATAFLOW(packet_number) || (primary_furnace_rx && !primary_ack_envelope && payload_len > 0)) &&
+             (message_type == MessageType::GET_STATUS_RESPONSE ||
                                                     message_type == MessageType::GET_SENSOR_DATA_RESPONSE ||
                                                     message_type == MessageType::GET_CONFIGURATION_RESPONSE ||
                                                     message_type == MessageType::GET_IDENTIFICATION_RESPONSE)) {
@@ -2010,6 +2050,10 @@ void Comfortnet::loop() {
             ESP_LOGI(TAG, "Primary UART TX first SET_NETWORK_NODE_LIST (0x14): furnace assignment %s",
                      this->primary_state_ == PrimaryControllerState::ACTIVE ? "confirmed" : "unconfirmed");
           }
+        } else if (this->primary_mode_ && tx_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE) {
+          this->primary_r2r_due_ = false;
+          this->primary_r2r_rx_window_ = true;
+          this->primary_last_r2r_at_ = now;
         }
         this->handle_message_(true, now);
         message_queued_ = QueuedMessageType::NONE;

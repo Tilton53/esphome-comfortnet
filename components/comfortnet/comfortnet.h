@@ -405,6 +405,8 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   uint32_t primary_first_node_list_tx_at_{0};
   uint8_t primary_rebind_probe_attempts_{0};
   uint32_t primary_last_r2r_at_{0};
+  bool primary_r2r_due_{false};
+  bool primary_r2r_rx_window_{false};
   uint32_t primary_last_demand_at_{0};
   uint32_t primary_last_status_at_{0};
   uint32_t primary_last_tx_at_{0};
