@@ -51,7 +51,7 @@ static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
 static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
 static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
 static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
-static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 250;
+static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 1000;
 static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
 static const uint8_t PRIMARY_REBIND_MIN_NODE_LISTS = 4;
 static const uint8_t PRIMARY_REBIND_MAX_PROBES = 4;  // Initial probe plus three retries.
@@ -650,6 +650,9 @@ void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_l
     this->primary_publish_network_status_(false);
     ESP_LOGE(TAG, "Primary-mode conflict: another coordinator is present on subnet 0x01 address 0xFF");
     return;
+  }
+  if (source_type == NodeType::GAS_FURNACE && this->primary_r2r_rx_window_) {
+    this->primary_r2r_rx_window_ = false;
   }
   if (message_type == MessageType::NODE_DISCOVERY_RESPONSE &&
       this->primary_state_ == PrimaryControllerState::DISCOVERY_SENT && this->primary_discovery_sent_ &&
