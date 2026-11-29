@@ -50,7 +50,7 @@ static const uint32_t PRIMARY_PROBE_MS = 15000;
 static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 1500;
 static const uint8_t PRIMARY_DISCOVERY_MAX_ATTEMPTS = 2;
 static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
-static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
+static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 3000;
 static const uint32_t PRIMARY_R2R_RX_WINDOW_MS = 1000;
 static const uint32_t PRIMARY_REBIND_MIN_ADVERTISE_MS = 5000;
 static const uint8_t PRIMARY_REBIND_MIN_NODE_LISTS = 4;
@@ -401,7 +401,7 @@ void Comfortnet::primary_schedule_demands_() {
   // Use maximum hold duration (0xF0) so the demand lease never expires between
   // refreshes. Only transmit inactive channels once when transitioning to 0%
   // so a 0% Cool Demand frame does not clear an active Heat Demand on Goodman boards.
-  const uint8_t duration = 0xF0;
+  const uint8_t duration = 0x20;
 
   if (this->primary_heat_demand_percent_ > 0 || this->primary_cool_demand_percent_ == 0) {
     this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::HEAT_DEMAND,
