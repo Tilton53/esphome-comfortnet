@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Expose 12 furnace PID and thermostat settings as read-only ESPHome sensors
+  so Home Assistant History can track the configuration across test flashes.
+  Use the test configuration's Ki of 0.00015, deadband thresholds of −0.05 °C
+  and +0.1 °C, and deadband Ki multiplier of 0.5.
+
 ## Commit history
 
 Entries are listed newest first and describe what each commit changed at the time, including changes superseded by later commits.

@@ -26,6 +26,21 @@ substitutions:
   # change to "true" only during isolated-bus validation.
   comfortnet_primary_mode: "true"
 
+  # Single source for the PID configuration and its Home Assistant history sensors.
+  # Temperature values here are in Celsius; deadband thresholds are differences.
+  pid_visual_min_temperature: "10"
+  pid_visual_max_temperature: "32"
+  pid_visual_temperature_step: "0.5"
+  pid_kp: "0.4"
+  pid_ki: "0.00015"  # Helps the integral climb past furnace min-fire faster.
+  pid_kd: "0.0"
+  pid_output_averaging_samples: "5"
+  pid_deadband_threshold_high: "0.1"
+  pid_deadband_threshold_low: "-0.05"
+  pid_deadband_kp_multiplier: "0.0"  # Prevents proportional bounce near setpoint.
+  pid_deadband_ki_multiplier: "0.5"  # Slows integral accumulation inside the deadband.
+  pid_deadband_kd_multiplier: "0.0"
+
 packages:
   comfortnet:
     url: https://github.com/Tilton53/esphome-comfortnet
@@ -80,6 +95,74 @@ sensor:
       name: "Furnace Controller Max Free Block"
     loop_time:
       name: "Furnace Controller Loop Time"
+
+  # Read-only configuration snapshots for Home Assistant Recorder.
+  # Keep the temperature-related values in °C, including steps and offsets.
+  - platform: template
+    name: "PID Visual Min Temperature"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 2
+    lambda: 'return ${pid_visual_min_temperature};'
+
+  - platform: template
+    name: "PID Visual Max Temperature"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 2
+    lambda: 'return ${pid_visual_max_temperature};'
+
+  - platform: template
+    name: "PID Visual Temperature Step"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 2
+    lambda: 'return ${pid_visual_temperature_step};'
+
+  - platform: template
+    name: "PID Kp"
+    accuracy_decimals: 6
+    lambda: 'return ${pid_kp};'
+
+  - platform: template
+    name: "PID Ki"
+    accuracy_decimals: 6
+    lambda: 'return ${pid_ki};'
+
+  - platform: template
+    name: "PID Kd"
+    accuracy_decimals: 6
+    lambda: 'return ${pid_kd};'
+
+  - platform: template
+    name: "PID Output Averaging Samples"
+    accuracy_decimals: 0
+    lambda: 'return ${pid_output_averaging_samples};'
+
+  - platform: template
+    name: "PID Deadband High Threshold"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 3
+    lambda: 'return ${pid_deadband_threshold_high};'
+
+  - platform: template
+    name: "PID Deadband Low Threshold"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 3
+    lambda: 'return ${pid_deadband_threshold_low};'
+
+  - platform: template
+    name: "PID Deadband Kp Multiplier"
+    accuracy_decimals: 6
+    lambda: 'return ${pid_deadband_kp_multiplier};'
+
+  - platform: template
+    name: "PID Deadband Ki Multiplier"
+    accuracy_decimals: 6
+    lambda: 'return ${pid_deadband_ki_multiplier};'
+
+  - platform: template
+    name: "PID Deadband Kd Multiplier"
+    accuracy_decimals: 6
+    lambda: 'return ${pid_deadband_kd_multiplier};'
+
   # --- TEMPERATURE ---
   - platform: homeassistant
     id: hallway_temperature_f
@@ -504,20 +587,20 @@ climate:
     cool_output: furnace_pid_cool_output
     default_target_temperature: 21.1
     visual:
-      min_temperature: 10 °C
-      max_temperature: 32 °C
-      temperature_step: 0.5 °C
+      min_temperature: ${pid_visual_min_temperature} °C
+      max_temperature: ${pid_visual_max_temperature} °C
+      temperature_step: ${pid_visual_temperature_step} °C
     control_parameters:
-      kp: 0.4
-      ki: 0.00005     # Cut in half to prevent massive integral windup during long recoveries
-      kd: 0.0
-      output_averaging_samples: 5
+      kp: ${pid_kp}
+      ki: ${pid_ki}
+      kd: ${pid_kd}
+      output_averaging_samples: ${pid_output_averaging_samples}
     deadband_parameters:
-      threshold_high: 0.2 °C
-      threshold_low: -0.2 °C
-      kp_multiplier: 0.0
-      ki_multiplier: 0.0
-      kd_multiplier: 0.0
+      threshold_high: ${pid_deadband_threshold_high} °C
+      threshold_low: ${pid_deadband_threshold_low} °C
+      kp_multiplier: ${pid_deadband_kp_multiplier}
+      ki_multiplier: ${pid_deadband_ki_multiplier}
+      kd_multiplier: ${pid_deadband_kd_multiplier}
     on_control:
       - lambda: |-
           ESP_LOGI("pid_calc", "Target: %.2f C | Current: %.2f C | Error: %.2f C | P: %.4f (%.1f%%) | I: %.4f (%.1f%%) | D: %.4f (%.1f%%) | Total Output: %.4f (%.1f%%)",
