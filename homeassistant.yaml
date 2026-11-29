@@ -22,6 +22,9 @@ substitutions:
   device_type: "0x01"
   ct_version: "2"
   comfortnet_update_interval: 10s
+  # Experimental subnet-primary coordinator mode. Keep off for normal use;
+  # change to "true" only during isolated-bus validation.
+  comfortnet_primary_mode: "false"
 
 packages:
   comfortnet:

@@ -73,6 +73,33 @@ struct PendingMessageToAddress : PendingMessage {
         dest_address(dest_address) {};
 };
 
+// Experimental primary-controller transmit item. This keeps coordinator-mode
+// addressing separate from the existing coordinator-assigned client queue.
+struct PrimaryTxFrame {
+  NodeAddress destination;
+  NodeAddress source;
+  Subnet subnet;
+  SendMethod method;
+  uint8_t parameter_1;
+  uint8_t parameter_2;
+  NodeType source_type;
+  MessageType message_type;
+  std::vector<uint8_t> payload;
+  bool expects_response;
+  bool require_arbitration{false};
+  uint8_t attempts{0};
+};
+
+enum class PrimaryControllerState : uint8_t {
+  DISABLED,
+  PROBING,
+  DISCOVERY_SENT,
+  ASSIGNING_FURNACE,
+  ACTIVE,
+  CONFLICT,
+  ERROR,
+};
+
 struct ComfortnetData {
   NodeType device_type;
   enum class DataType { BOOLEAN, FLOAT, STRING } type;
@@ -138,6 +165,7 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
 
   void set_device_type(uint8_t type) { device_type_ = static_cast<NodeType>(type); }
   void set_ct_version(uint8_t version) { ct_version_ = version; }
+  void set_primary_mode(bool enabled) { primary_mode_ = enabled; }
   void set_flow_control_pin(esphome::GPIOPin *flow_control_pin) { this->flow_control_pin_ = flow_control_pin; }
   void set_manufacturer_id(uint16_t manufacturer_id);
   void reconnect();
@@ -252,6 +280,20 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
   void publish_user_menu_response_();
   void log_unknown_furnace_mdi_(MessageType message_type, const uint8_t *payload, uint8_t payload_len);
   bool queue_control_command_(NodeType target_type, CommandType command, const std::vector<uint8_t> &command_data);
+  void primary_setup_(uint32_t now);
+  void primary_loop_(uint32_t now);
+  void primary_handle_frame_(const uint8_t *payload, uint8_t payload_len, NodeAddress destination,
+                             NodeAddress source, Subnet subnet, SendMethod method, uint8_t parameter_1,
+                             NodeType source_type, MessageType message_type, uint32_t now);
+  void queue_primary_frame_(NodeAddress destination, Subnet subnet, SendMethod method, uint8_t parameter_1,
+                            uint8_t parameter_2, MessageType message_type, const std::vector<uint8_t> &payload,
+                            bool expects_response, bool require_arbitration = false);
+  void queue_primary_routed_(NodeType target_type, MessageType message_type, const std::vector<uint8_t> &payload);
+  void queue_primary_command_(NodeType target_type, CommandType command, const std::vector<uint8_t> &command_data);
+  void primary_schedule_demands_();
+  void primary_transmit_next_(uint32_t now);
+  void primary_publish_network_status_(bool connected);
+  std::vector<uint8_t> build_primary_node_list_() const;
   void read_buffer_(int bytes_available, uint32_t now);
   void handle_message_(bool is_tx, uint32_t now);
   uint16_t calculate_crc_(const uint8_t *data, uint8_t data_len);
@@ -339,6 +381,35 @@ class Comfortnet : public esphome::Component, public esphome::uart::UARTDevice {
 
   MacAddress mac_address_;
   uint8_t ct_version_{2};  // Numerical value representing the desired CT version (either 1 or 2)
+  bool primary_mode_{false};  // Experimental Goodman primary-controller profile; disabled by default
+  bool primary_started_{false};
+  bool primary_conflict_{false};
+  bool primary_furnace_discovered_{false};
+  bool primary_discovery_sent_{false};
+  bool primary_address_sent_{false};
+  bool primary_waiting_response_{false};
+  bool primary_inflight_from_pending_{false};
+  PrimaryControllerState primary_state_{PrimaryControllerState::DISABLED};
+  PrimaryTxFrame primary_inflight_{};
+  MessageType primary_expected_response_{MessageType::REQUEST_TO_RECEIVE_RESPONSE};
+  uint32_t primary_started_at_{0};
+  uint32_t primary_last_node_list_at_{0};
+  uint32_t primary_last_r2r_at_{0};
+  uint32_t primary_last_demand_at_{0};
+  uint32_t primary_last_status_at_{0};
+  uint32_t primary_last_tx_at_{0};
+  uint32_t primary_last_node_list_ack_at_{0};
+  uint8_t primary_response_attempts_{0};
+  std::queue<PrimaryTxFrame> primary_tx_queue_;
+  MacAddress primary_furnace_mac_{};
+  SessionId primary_furnace_session_{};
+  NodeAddress primary_furnace_address_{static_cast<NodeAddress>(0x01)};
+  Subnet primary_furnace_subnet_{static_cast<Subnet>(0x02)};
+  int32_t primary_heat_demand_percent_{0};
+  int32_t primary_cool_demand_percent_{0};
+  int32_t primary_aux_heat_demand_percent_{0};
+  int32_t primary_fan_demand_percent_{0};
+  int32_t primary_fan_mode_{0};
   NodeType device_type_{NodeType::DIAGNOSTIC_DEVICE};
   NodeAddress node_id_{static_cast<NodeAddress>(0)};
   Subnet subnet_{Subnet::BROADCAST};

@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 #ifndef ARDUINO
 #include "esp_timer.h"
@@ -44,6 +45,16 @@ static const uint8_t CMD_HEADER_SIZE = 2;
 static const uint8_t USER_MENU_REQUEST_SIZE = 6;
 static const uint16_t GOODMAN_MANUFACTURER_ID = 0x0014;
 static const uint32_t GOODMAN_MENU_POLL_INTERVAL = 5000;
+static const uint32_t PRIMARY_PROBE_MS = 1500;
+static const uint32_t PRIMARY_DISCOVERY_TIMEOUT_MS = 600;
+static const uint32_t PRIMARY_RESPONSE_TIMEOUT_MS = 1200;
+static const uint32_t PRIMARY_NODE_LIST_INTERVAL_MS = 1200;
+static const uint32_t PRIMARY_DEMAND_INTERVAL_MS = 3000;
+static const uint32_t PRIMARY_STATUS_INTERVAL_MS = 5000;
+static constexpr Subnet GOODMAN_PRIMARY_SUBNET = static_cast<Subnet>(0x01);
+static constexpr Subnet GOODMAN_EQUIPMENT_SUBNET = static_cast<Subnet>(0x02);
+static constexpr NodeAddress GOODMAN_PRIMARY_ADDRESS = static_cast<NodeAddress>(0xFF);
+static constexpr NodeAddress GOODMAN_FURNACE_ADDRESS = static_cast<NodeAddress>(0x01);
 
 struct UserMenuSelector {
   uint8_t menu_file;
@@ -229,6 +240,371 @@ static std::string menu_value_after_label_(const std::string &display, const std
 void Comfortnet::queue_message(PendingMessage message) {
   pending_messages_.push(std::move(message));
   publish_pending_message_count_();
+}
+
+void Comfortnet::primary_setup_(uint32_t now) {
+  this->session_id_.setRandom();
+  this->node_id_ = GOODMAN_PRIMARY_ADDRESS;
+  this->subnet_ = GOODMAN_PRIMARY_SUBNET;
+  this->primary_started_ = true;
+  this->primary_conflict_ = false;
+  this->primary_furnace_discovered_ = false;
+  this->primary_discovery_sent_ = false;
+  this->primary_address_sent_ = false;
+  this->primary_waiting_response_ = false;
+  this->primary_inflight_from_pending_ = false;
+  this->primary_state_ = PrimaryControllerState::PROBING;
+  this->primary_started_at_ = now;
+  this->primary_last_node_list_at_ = now;
+  this->primary_last_demand_at_ = now;
+  this->primary_last_status_at_ = now;
+  this->primary_last_tx_at_ = now;
+  this->primary_last_node_list_ack_at_ = 0;
+  this->primary_response_attempts_ = 0;
+  std::queue<PrimaryTxFrame>().swap(this->primary_tx_queue_);
+  std::queue<PendingMessage>().swap(this->pending_messages_);
+  this->polling_due_ = false;
+  this->poll_request_pending_ = false;
+  this->direct_poll_mode_ = false;
+  this->node_list_size_ = 0;
+  this->last_address_confirm_time_ = now;
+  this->last_read_time_ = now;
+  this->primary_publish_network_status_(false);
+  ESP_LOGE(TAG,
+           "EXPERIMENTAL primary mode enabled: source=0xFF subnet=0x01 type=0x%02X. "
+           "Keep disabled unless this Goodman-only wire profile has been verified; conflicting masters can disrupt HVAC.",
+           static_cast<unsigned int>(this->device_type_));
+}
+
+void Comfortnet::primary_publish_network_status_(bool connected) {
+  call_listener_(DATA_KEY_NETWORK_STATUS,
+                 (struct ComfortnetData) {this->device_type_, ComfortnetData::DataType::BOOLEAN, connected});
+}
+
+void Comfortnet::queue_primary_frame_(NodeAddress destination, Subnet subnet, SendMethod method, uint8_t parameter_1,
+                                      uint8_t parameter_2, MessageType message_type,
+                                      const std::vector<uint8_t> &payload, bool expects_response,
+                                      bool require_arbitration) {
+  if (!this->primary_started_ || this->primary_conflict_ ||
+      this->primary_state_ == PrimaryControllerState::ERROR) {
+    ESP_LOGW(TAG, "Primary-mode TX suppressed while controller is not in a usable state");
+    return;
+  }
+  if (message_type == MessageType::SET_NETWORK_NODE_LIST ||
+      message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE) {
+    // Retain only the latest periodic network snapshot/slot request if the bus
+    // or reply path is temporarily congested.
+    std::queue<PrimaryTxFrame> retained;
+    while (!this->primary_tx_queue_.empty()) {
+      auto queued = std::move(this->primary_tx_queue_.front());
+      this->primary_tx_queue_.pop();
+      if (queued.message_type != message_type) {
+        retained.push(std::move(queued));
+      }
+    }
+    this->primary_tx_queue_ = std::move(retained);
+  }
+  if (this->primary_tx_queue_.size() >= 32) {
+    ESP_LOGE(TAG, "Primary-mode transmit queue full; dropping message 0x%02X",
+             static_cast<unsigned int>(message_type));
+    return;
+  }
+  this->primary_tx_queue_.push(PrimaryTxFrame{
+      destination, GOODMAN_PRIMARY_ADDRESS, subnet, method, parameter_1, parameter_2, this->device_type_,
+      message_type, payload, expects_response, require_arbitration, 0});
+}
+
+void Comfortnet::queue_primary_routed_(NodeType target_type, MessageType message_type,
+                                       const std::vector<uint8_t> &payload) {
+  this->queue_primary_frame_(NodeAddress::COORDINATOR, GOODMAN_PRIMARY_SUBNET, SendMethod::NODE_TYPE,
+                             static_cast<uint8_t>(target_type), 0, message_type, payload, true);
+}
+
+void Comfortnet::queue_primary_command_(NodeType target_type, CommandType command,
+                                        const std::vector<uint8_t> &command_data) {
+  std::vector<uint8_t> payload;
+  payload.reserve(command_data.size() + CMD_HEADER_SIZE);
+  const uint16_t command_id = static_cast<uint16_t>(command);
+  payload.push_back(static_cast<uint8_t>(command_id & 0xFF));
+  payload.push_back(static_cast<uint8_t>((command_id >> 8) & 0xFF));
+  payload.insert(payload.end(), command_data.begin(), command_data.end());
+  std::queue<PrimaryTxFrame> retained;
+  while (!this->primary_tx_queue_.empty()) {
+    auto queued = std::move(this->primary_tx_queue_.front());
+    this->primary_tx_queue_.pop();
+    const bool same_command = queued.message_type == MessageType::SET_CONTROL_COMMAND &&
+        queued.method == SendMethod::NODE_TYPE && queued.parameter_1 == static_cast<uint8_t>(target_type) &&
+        queued.payload.size() >= CMD_HEADER_SIZE && queued.payload[0] == payload[0] &&
+        queued.payload[1] == payload[1];
+    if (!same_command) retained.push(std::move(queued));
+  }
+  this->primary_tx_queue_ = std::move(retained);
+  this->queue_primary_routed_(target_type, MessageType::SET_CONTROL_COMMAND, payload);
+}
+
+std::vector<uint8_t> Comfortnet::build_primary_node_list_() const {
+  // Experimental Goodman profile per the supplied capture interpretation:
+  // consecutive [subnet, node-address] pairs, padded to 16 bytes.
+  std::vector<uint8_t> payload(16, 0x00);
+  payload[0] = static_cast<uint8_t>(GOODMAN_PRIMARY_SUBNET);
+  payload[1] = static_cast<uint8_t>(GOODMAN_PRIMARY_ADDRESS);
+  if (this->primary_furnace_discovered_) {
+    payload[2] = static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET);
+    payload[3] = static_cast<uint8_t>(this->primary_furnace_address_);
+  }
+  return payload;
+}
+
+void Comfortnet::primary_schedule_demands_() {
+  if (this->primary_tx_queue_.size() + this->pending_messages_.size() > 12) {
+    ESP_LOGW(TAG, "Primary-mode demand refresh deferred; transmit queue depth=%u",
+             static_cast<unsigned int>(this->primary_tx_queue_.size() + this->pending_messages_.size()));
+    return;
+  }
+  // A two-minute demand lease is refreshed every three seconds. The 0x20
+  // duration byte is minutes<<4; the final byte is percent in half-percent units.
+  constexpr int32_t lease_minutes = 2;
+  const uint8_t duration = static_cast<uint8_t>(lease_minutes << 4);
+  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::HEAT_DEMAND,
+                               {duration, static_cast<uint8_t>(this->primary_heat_demand_percent_ * 2)});
+  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::COOL_DEMAND,
+                               {duration, static_cast<uint8_t>(this->primary_cool_demand_percent_ * 2)});
+  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::AUX_HEAT_DEMAND,
+                               {duration, static_cast<uint8_t>(this->primary_aux_heat_demand_percent_ * 2)});
+  this->queue_primary_command_(NodeType::GAS_FURNACE, CommandType::FAN_DEMAND,
+                               {duration, static_cast<uint8_t>(this->primary_fan_mode_),
+                                static_cast<uint8_t>(this->primary_fan_demand_percent_ * 2)});
+}
+
+void Comfortnet::primary_loop_(uint32_t now) {
+  if (!this->primary_started_ || this->primary_conflict_) {
+    return;
+  }
+  if (this->primary_state_ == PrimaryControllerState::PROBING &&
+      now - this->primary_started_at_ >= PRIMARY_PROBE_MS && !this->primary_discovery_sent_) {
+    // The discovery payload's first byte is the node-type filter.
+    this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
+                               MessageType::NODE_DISCOVERY,
+                               {static_cast<uint8_t>(NodeType::GAS_FURNACE)}, false, true);
+    this->primary_discovery_sent_ = true;
+    this->primary_state_ = PrimaryControllerState::DISCOVERY_SENT;
+    ESP_LOGW(TAG, "Experimental primary profile sent furnace discovery on broadcast subnet");
+  }
+  if (this->primary_state_ == PrimaryControllerState::DISCOVERY_SENT &&
+      now - this->primary_started_at_ >= PRIMARY_PROBE_MS + PRIMARY_DISCOVERY_TIMEOUT_MS &&
+      !this->primary_furnace_discovered_) {
+    this->primary_state_ = PrimaryControllerState::ERROR;
+    this->primary_publish_network_status_(false);
+    ESP_LOGE(TAG, "Primary-mode discovery timed out; no furnace address assignment will be attempted");
+    return;
+  }
+
+  if (this->primary_furnace_discovered_ && !this->primary_address_sent_) {
+    std::vector<uint8_t> payload;
+    payload.reserve(2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE + 1);
+    payload.push_back(static_cast<uint8_t>(this->primary_furnace_address_));
+    payload.push_back(static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET));
+    this->primary_furnace_mac_.write(payload);
+    this->primary_furnace_session_.write(payload);
+    payload.push_back(0x01);
+    this->queue_primary_frame_(NodeAddress::BROADCAST, Subnet::BROADCAST, SendMethod::NO_ROUTE, 0, 0,
+                               MessageType::SET_ADDRESS, payload, true, true);
+    this->primary_address_sent_ = true;
+    this->primary_state_ = PrimaryControllerState::ASSIGNING_FURNACE;
+  }
+
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
+      now - this->primary_last_node_list_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
+    this->primary_last_node_list_at_ = now;
+    this->queue_primary_frame_(NodeAddress::BROADCAST, GOODMAN_PRIMARY_SUBNET, SendMethod::NO_ROUTE, 0, 0,
+                               MessageType::SET_NETWORK_NODE_LIST, this->build_primary_node_list_(), false);
+  }
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE && this->primary_furnace_discovered_ &&
+      now - this->primary_last_r2r_at_ >= PRIMARY_NODE_LIST_INTERVAL_MS) {
+    this->primary_last_r2r_at_ = now;
+    std::vector<uint8_t> r2r_payload{R2R_CODE};
+    this->mac_address_.write(r2r_payload);
+    this->session_id_.write(r2r_payload);
+    this->queue_primary_frame_(this->primary_furnace_address_, GOODMAN_EQUIPMENT_SUBNET,
+                               SendMethod::NO_ROUTE, 0, 0, MessageType::REQUEST_TO_RECEIVE_RESPONSE,
+                               r2r_payload, true);
+  }
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
+      now - this->primary_last_demand_at_ >= PRIMARY_DEMAND_INTERVAL_MS) {
+    this->primary_last_demand_at_ = now;
+    this->primary_schedule_demands_();
+  }
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE &&
+      now - this->primary_last_status_at_ >= PRIMARY_STATUS_INTERVAL_MS) {
+    this->primary_last_status_at_ = now;
+    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_STATUS, {});
+  }
+  if (this->primary_state_ == PrimaryControllerState::ACTIVE) {
+    this->queue_next_goodman_menu_poll_(now);
+  }
+
+  if (this->primary_waiting_response_ && now - this->primary_last_tx_at_ >= PRIMARY_RESPONSE_TIMEOUT_MS) {
+    this->primary_waiting_response_ = false;
+    if (!this->primary_inflight_from_pending_ && ++this->primary_response_attempts_ < 3 &&
+        this->primary_inflight_.expects_response) {
+      ESP_LOGW(TAG, "Primary-mode retry %u for message 0x%02X",
+               static_cast<unsigned int>(this->primary_response_attempts_),
+               static_cast<unsigned int>(this->primary_inflight_.message_type));
+      this->primary_inflight_.require_arbitration = true;
+      this->primary_tx_queue_.push(this->primary_inflight_);
+    } else if (this->primary_inflight_from_pending_ || this->primary_response_attempts_ >= 3) {
+      ESP_LOGW(TAG, "Primary-mode response timeout; giving up on message 0x%02X",
+               static_cast<unsigned int>(this->primary_expected_response_));
+      this->primary_response_attempts_ = 0;
+      if (this->primary_inflight_from_pending_ && !this->pending_messages_.empty()) {
+        this->pending_messages_.pop();
+        this->publish_pending_message_count_();
+      }
+      this->primary_inflight_from_pending_ = false;
+      if (this->primary_expected_response_ == MessageType::SET_ADDRESS_RESPONSE) {
+        this->primary_state_ = PrimaryControllerState::ERROR;
+        this->primary_publish_network_status_(false);
+        return;
+      }
+    }
+  }
+  this->primary_transmit_next_(now);
+}
+
+void Comfortnet::primary_transmit_next_(uint32_t now) {
+  if (this->message_queued_ != QueuedMessageType::NONE || this->primary_waiting_response_ ||
+      (this->primary_tx_queue_.empty() && this->pending_messages_.empty())) {
+    return;
+  }
+  if (now - this->last_read_time_ < MINIMUM_SLOT_DELAY || this->available() > 0) {
+    return;
+  }
+  // Demand/poll transactions outrank periodic node-list/R2R refreshes, but do
+  // not overtake a primary handshake frame that explicitly expects a reply.
+  const bool send_pending_first = !this->pending_messages_.empty() &&
+      (this->primary_tx_queue_.empty() || !this->primary_tx_queue_.front().expects_response);
+  if (send_pending_first) {
+    const PendingMessage &message = this->pending_messages_.front();
+    uint16_t command_id = 0;
+    if (message.packet_type == MessageType::SET_CONTROL_COMMAND && message.payload.size() >= CMD_HEADER_SIZE) {
+      command_id = static_cast<uint16_t>(message.payload[0] | (message.payload[1] << 8));
+    }
+    ESP_LOGI(TAG, "Primary tx queued msg=0x%02X command=0x%04X route=0x%02X depth=%u",
+             static_cast<unsigned int>(message.packet_type), command_id,
+             static_cast<unsigned int>(message.send_param_1),
+             static_cast<unsigned int>(this->pending_messages_.size()));
+    this->transmit_message_(NodeAddress::COORDINATOR, GOODMAN_PRIMARY_ADDRESS, GOODMAN_PRIMARY_SUBNET,
+                            message.send_method, message.send_param_1, 0, this->device_type_, message.packet_type,
+                            PACKET_NUMBER(false, false), message.payload);
+    this->primary_expected_response_ = PACKET_RESPONSE(message.packet_type);
+    this->primary_waiting_response_ = true;
+    this->primary_inflight_from_pending_ = true;
+    this->primary_last_tx_at_ = now;
+    return;
+  }
+  this->primary_inflight_ = std::move(this->primary_tx_queue_.front());
+  this->primary_tx_queue_.pop();
+  const bool version_1 = this->primary_inflight_.subnet == Subnet::VERSION_1;
+  const bool is_primary_dataflow = this->primary_inflight_.message_type == MessageType::NODE_DISCOVERY ||
+                                  this->primary_inflight_.message_type == MessageType::SET_ADDRESS ||
+                                  this->primary_inflight_.message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE;
+  this->transmit_message_(this->primary_inflight_.destination, this->primary_inflight_.source,
+                          this->primary_inflight_.subnet, this->primary_inflight_.method,
+                          this->primary_inflight_.parameter_1, this->primary_inflight_.parameter_2,
+                          this->primary_inflight_.source_type, this->primary_inflight_.message_type,
+                          PACKET_NUMBER(is_primary_dataflow, version_1), this->primary_inflight_.payload,
+                          this->primary_inflight_.require_arbitration);
+  this->primary_last_tx_at_ = now;
+  this->primary_inflight_from_pending_ = false;
+  if (this->primary_inflight_.expects_response) {
+    this->primary_expected_response_ =
+        this->primary_inflight_.message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE
+            ? MessageType::REQUEST_TO_RECEIVE_RESPONSE
+            : PACKET_RESPONSE(this->primary_inflight_.message_type);
+    this->primary_waiting_response_ = true;
+  }
+}
+
+void Comfortnet::primary_handle_frame_(const uint8_t *payload, uint8_t payload_len, NodeAddress destination,
+                                       NodeAddress source, Subnet subnet, SendMethod method, uint8_t parameter_1,
+                                       NodeType source_type, MessageType message_type, uint32_t now) {
+  if (subnet == GOODMAN_PRIMARY_SUBNET && source == NodeAddress::COORDINATOR &&
+      (source_type == NodeType::THERMOSTAT || source_type == NodeType::NETWORK_COORDINATOR)) {
+    this->primary_conflict_ = true;
+    this->primary_state_ = PrimaryControllerState::CONFLICT;
+    this->primary_publish_network_status_(false);
+    ESP_LOGE(TAG, "Primary-mode conflict: another thermostat is present on subnet 0x01 address 0x01");
+    return;
+  }
+  if (message_type == MessageType::NODE_DISCOVERY_RESPONSE && destination == GOODMAN_PRIMARY_ADDRESS &&
+      payload_len >= 2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE && !this->primary_furnace_discovered_) {
+    const NodeType discovered_type = static_cast<NodeType>(payload[0]);
+    if (discovered_type != NodeType::GAS_FURNACE) {
+      return;
+    }
+    memcpy(this->primary_furnace_mac_.mac, payload + 2, MAC_ADDRESS_SIZE);
+    memcpy(this->primary_furnace_session_.sessionid, payload + 2 + MAC_ADDRESS_SIZE, SESSION_ID_SIZE);
+    this->primary_furnace_discovered_ = true;
+    this->primary_furnace_address_ = GOODMAN_FURNACE_ADDRESS;
+    this->node_list_[static_cast<uint8_t>(this->primary_furnace_address_)] = NodeType::GAS_FURNACE;
+    this->node_list_size_ = 2;
+    memcpy(this->node_mac_list_[static_cast<uint8_t>(this->primary_furnace_address_)].mac,
+           this->primary_furnace_mac_.mac, MAC_ADDRESS_SIZE);
+    this->primary_state_ = PrimaryControllerState::ASSIGNING_FURNACE;
+    ESP_LOGI(TAG, "Primary-mode discovery found furnace MAC/session; scheduling address assignment");
+  }
+  bool valid_furnace_address_ack =
+      message_type == MessageType::SET_ADDRESS_RESPONSE && destination == GOODMAN_PRIMARY_ADDRESS &&
+      source == this->primary_furnace_address_ && subnet == GOODMAN_EQUIPMENT_SUBNET &&
+      payload_len >= 2 + MAC_ADDRESS_SIZE + SESSION_ID_SIZE + 1 &&
+      payload[ADDRESS_NODE_ID_POS] == static_cast<uint8_t>(this->primary_furnace_address_) &&
+      payload[ADDRESS_SUBNET_POS] == static_cast<uint8_t>(GOODMAN_EQUIPMENT_SUBNET) &&
+      payload[ADDRESS_MAC_POS + MAC_ADDRESS_SIZE + SESSION_ID_SIZE] == 0x01;
+  for (uint8_t i = 0; valid_furnace_address_ack && i < MAC_ADDRESS_SIZE; i++) {
+    valid_furnace_address_ack = payload[ADDRESS_MAC_POS + i] == this->primary_furnace_mac_.mac[i];
+  }
+  for (uint8_t i = 0; valid_furnace_address_ack && i < SESSION_ID_SIZE; i++) {
+    valid_furnace_address_ack =
+        payload[ADDRESS_MAC_POS + MAC_ADDRESS_SIZE + i] == this->primary_furnace_session_.sessionid[i];
+  }
+  if (valid_furnace_address_ack && this->primary_address_sent_) {
+    this->primary_waiting_response_ = false;
+    this->primary_inflight_from_pending_ = false;
+    this->primary_response_attempts_ = 0;
+    this->primary_state_ = PrimaryControllerState::ACTIVE;
+    this->primary_last_node_list_at_ = now - PRIMARY_NODE_LIST_INTERVAL_MS;
+    this->primary_last_r2r_at_ = now - PRIMARY_NODE_LIST_INTERVAL_MS;
+    this->primary_last_demand_at_ = now - PRIMARY_DEMAND_INTERVAL_MS;
+    this->primary_last_status_at_ = now - PRIMARY_STATUS_INTERVAL_MS;
+    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_IDENTIFICATION, {});
+    this->queue_primary_routed_(NodeType::GAS_FURNACE, MessageType::GET_CONFIGURATION, {});
+    this->primary_publish_network_status_(true);
+    ESP_LOGW(TAG, "Experimental primary-mode furnace address assignment acknowledged; queued identification/config sync");
+  } else if (this->primary_waiting_response_ && destination == GOODMAN_PRIMARY_ADDRESS &&
+             message_type == this->primary_expected_response_) {
+    this->primary_waiting_response_ = false;
+    this->primary_response_attempts_ = 0;
+    if (this->primary_inflight_from_pending_ && !this->pending_messages_.empty() &&
+        message_type == PACKET_RESPONSE(this->pending_messages_.front().packet_type)) {
+      ESP_LOGI(TAG, "Primary-mode response 0x%02X completed queued request 0x%02X",
+               static_cast<unsigned int>(message_type),
+               static_cast<unsigned int>(this->pending_messages_.front().packet_type));
+      this->pending_messages_.pop();
+      this->publish_pending_message_count_();
+    }
+    this->primary_inflight_from_pending_ = false;
+  }
+  if (message_type == MessageType::REQUEST_TO_RECEIVE_RESPONSE && destination == GOODMAN_PRIMARY_ADDRESS &&
+      payload_len > 0 && payload[ACK_POS] == R2R_ACK) {
+    this->last_r2r_time_ = now;
+  }
+  if (message_type == MessageType::SET_NETWORK_NODE_LIST_RESPONSE &&
+      destination == GOODMAN_PRIMARY_ADDRESS && subnet == GOODMAN_PRIMARY_SUBNET) {
+    this->primary_last_node_list_ack_at_ = now;
+    ESP_LOGD(TAG, "Primary node-list response received from 0x%02X", static_cast<unsigned int>(source));
+  }
+  (void) method;
+  (void) parameter_1;
 }
 
 void Comfortnet::set_manufacturer_id(uint16_t manufacturer_id) {
@@ -698,6 +1074,26 @@ bool Comfortnet::furnace_set_demand(CommandType command, int32_t demand_percent,
     ESP_LOGW(TAG, "Furnace demand requires 0-100 percent and a 1-15 minute refresh duration");
     return false;
   }
+  if (this->primary_mode_) {
+    switch (command) {
+      case CommandType::HEAT_DEMAND:
+        this->primary_heat_demand_percent_ = demand_percent;
+        break;
+      case CommandType::COOL_DEMAND:
+        this->primary_cool_demand_percent_ = demand_percent;
+        break;
+      case CommandType::AUX_HEAT_DEMAND:
+      case CommandType::BACK_UP_HEAT_DEMAND:
+        this->primary_aux_heat_demand_percent_ = demand_percent;
+        break;
+      default:
+        // Keep non-thermostat supplemental demands on the normal command path.
+        return queue_control_command_(NodeType::GAS_FURNACE, command,
+                                      {static_cast<uint8_t>(duration_minutes << 4),
+                                       static_cast<uint8_t>(demand_percent * 2)});
+    }
+    return true;
+  }
   // The demand timer uses its high nibble for minutes; the demand byte is in half-percent units.
   return queue_control_command_(NodeType::GAS_FURNACE, command,
                                 {static_cast<uint8_t>(duration_minutes << 4),
@@ -710,6 +1106,11 @@ bool Comfortnet::furnace_set_fan_demand(int32_t mode, int32_t demand_percent, in
     ESP_LOGW(TAG, "Fan demand requires mode 0-5, demand 0-100 percent, and duration 1-15 minutes");
     return false;
   }
+  if (this->primary_mode_) {
+    this->primary_fan_mode_ = mode;
+    this->primary_fan_demand_percent_ = demand_percent;
+    return true;
+  }
   return queue_control_command_(NodeType::GAS_FURNACE, CommandType::FAN_DEMAND,
                                 {static_cast<uint8_t>(duration_minutes << 4), static_cast<uint8_t>(mode),
                                  static_cast<uint8_t>(demand_percent * 2)});
@@ -720,11 +1121,31 @@ void Comfortnet::setup() {
     flow_control_pin_->setup();
   }
   mac_address_.setRandom();
+  if (this->primary_mode_) {
+    // The experiment advertises thermostat equipment identity. This does not
+    // alter the default/client role when primary_mode is disabled.
+    this->device_type_ = NodeType::THERMOSTAT;
+#ifdef ARDUINO
+    const uint32_t now = millis();
+#else
+    const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+#endif
+    this->primary_setup_(now);
+  }
 }
 
 void Comfortnet::reconnect() {
   ESP_LOGI(TAG, "Reconnect requested; resetting ClimateTalk network session");
   this->disconnect_();
+  if (this->primary_mode_) {
+#ifdef ARDUINO
+    const uint32_t now = millis();
+#else
+    const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+#endif
+    this->primary_setup_(now);
+    return;
+  }
   ESP_LOGI(TAG, "Waiting for a network discovery broadcast to rejoin");
 }
 
@@ -915,8 +1336,12 @@ void Comfortnet::handle_message_(bool is_tx, uint32_t now) {
   }
 
   std::vector<uint8_t> return_payload;
-  // Network member logic
-  if (node_id_ != static_cast<NodeAddress>(0)) {
+  // Primary mode has its own role-specific incoming-frame handling. The default
+  // mode below remains the existing coordinator-assigned client behavior.
+  if (this->primary_mode_) {
+    this->primary_handle_frame_(payload, payload_len, dst_adr, src_adr, subnet, send_method, send_param_1,
+                                source_node_type, message_type, now);
+  } else if (node_id_ != static_cast<NodeAddress>(0)) {
     /**
      * We are a network member
      */
@@ -1329,28 +1754,31 @@ void Comfortnet::loop() {
 #else
   const uint32_t now = (uint32_t) (esp_timer_get_time() / 1000);
 #endif
-  if (!polling_due_ && update_interval_millis_ > 0 &&
-      now - last_poll_enqueue_time_ >= update_interval_millis_) {
-    polling_due_ = true;
+  if (this->primary_mode_) {
+    this->primary_loop_(now);
+  } else {
+    if (!polling_due_ && update_interval_millis_ > 0 &&
+        now - last_poll_enqueue_time_ >= update_interval_millis_) {
+      polling_due_ = true;
+    }
+    if (node_id_ != static_cast<NodeAddress>(0) && !this->direct_poll_mode_ &&
+        (pending_messages_.size() > 0 || (polling_due_ && !polling_queue_.empty())) &&
+        now - this->last_r2r_time_ >= R2R_FALLBACK_TIMEOUT) {
+      this->direct_poll_mode_ = true;
+      ESP_LOGW(TAG, "No R2R for %u ms with %u queued message(s); enabling direct-poll fallback",
+               static_cast<unsigned int>(now - this->last_r2r_time_),
+               static_cast<unsigned int>(pending_messages_.size()));
+    }
+    if (this->direct_poll_mode_) {
+      queue_next_poll_(now, true);
+    }
+    if (this->direct_poll_command_waiting_response_ &&
+        now - this->direct_poll_command_tx_time_ >= REQUEST_TIMEOUT) {
+      this->direct_poll_command_waiting_response_ = false;
+      ESP_LOGW(TAG, "Direct-poll fallback command response timed out; command remains queued");
+    }
+    this->queue_next_goodman_menu_poll_(now);
   }
-  if (node_id_ != static_cast<NodeAddress>(0) && !this->direct_poll_mode_ &&
-      (pending_messages_.size() > 0 || (polling_due_ && !polling_queue_.empty())) &&
-      now - this->last_r2r_time_ >= R2R_FALLBACK_TIMEOUT) {
-    this->direct_poll_mode_ = true;
-    ESP_LOGW(TAG, "No R2R for %u ms with %u queued message(s); enabling direct-poll fallback",
-             static_cast<unsigned int>(now - this->last_r2r_time_),
-             static_cast<unsigned int>(pending_messages_.size()));
-  }
-  if (this->direct_poll_mode_) {
-    queue_next_poll_(now, true);
-  }
-  if (this->direct_poll_command_waiting_response_ &&
-      now - this->direct_poll_command_tx_time_ >= REQUEST_TIMEOUT) {
-    this->direct_poll_command_waiting_response_ = false;
-    ESP_LOGW(TAG, "Direct-poll fallback command response timed out; command remains queued");
-  }
-
-  this->queue_next_goodman_menu_poll_(now);
 
   if (message_queued_ != QueuedMessageType::NONE) {
     uint32_t delay = message_queued_ == QueuedMessageType::ARBITRATION ? this->slot_delay_ : MINIMUM_SLOT_DELAY;
@@ -1387,7 +1815,8 @@ void Comfortnet::loop() {
   if (bytes_available > 0) {
     this->last_read_time_ = now;
     this->read_buffer_(bytes_available, now);
-  } else if (node_id_ != static_cast<NodeAddress>(0) && now - this->last_read_time_ > SILENCE_TIMEOUT) {
+  } else if (!this->primary_mode_ && node_id_ != static_cast<NodeAddress>(0) &&
+             now - this->last_read_time_ > SILENCE_TIMEOUT) {
     ESP_LOGW(TAG, "Network appears to be offline");
     disconnect_();
     // Disconnect
@@ -1395,7 +1824,8 @@ void Comfortnet::loop() {
     ESP_LOGW(TAG, "Timed out reading partial message");
     rx_message_.clear();
   }
-  if (node_id_ != static_cast<NodeAddress>(0) && (now - this->last_address_confirm_time_ > NETWORK_TIMEOUT)) {
+  if (!this->primary_mode_ && node_id_ != static_cast<NodeAddress>(0) &&
+      (now - this->last_address_confirm_time_ > NETWORK_TIMEOUT)) {
     ESP_LOGW(TAG, "Dropped from network, discarding session information");
     disconnect_();
   }
