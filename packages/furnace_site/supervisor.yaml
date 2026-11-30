@@ -158,6 +158,7 @@ script:
               id(thermal_window_interrupted) = true;
               // No room contribution, damper closures, fan, cool, or override during trial/recovery.
               const bool fan = cn->furnace_set_fan_demand(0, 0, 1);
+              if (fan) hourly_fan_runtime::runtime().track_top_up(now, false);
               const bool heat = cn->furnace_set_demand(comfortnet::CommandType::HEAT_DEMAND, heat_pct, 1);
               const bool cool = cn->furnace_set_demand(comfortnet::CommandType::COOL_DEMAND, 0, 1);
               // The commissioned relay trial controls its own pulses. Track its last stop for normal restart.
@@ -393,15 +394,15 @@ script:
           // Fan-only override always runs the blower. A blocked zone request
           // also runs the blower but leaves both thermal demands at zero.
            // Hourly circulation is lowest priority and never changes the selected mode.
-           const bool hourly_circulation = hourly_fan_runtime::runtime().needs_fan(
+           const bool independent_fan = mismatch_circulation || explicit_fan_only || dehumidification_percent > 0 ||
+               ((heating || cooling) && zone_call && (!sensors_agree || room_call_blocked_by_hallway));
+           auto &fan_runtime = hourly_fan_runtime::runtime();
+           const bool hourly_circulation = fan_runtime.needs_fan(
                now, id(minimum_fan_runtime_per_hour).state,
-               ((override_mode == "PID" && !pid_off) || automatic_mode) && !window.pending(),
+               !independent_fan && ((override_mode == "PID" && !pid_off) || automatic_mode) && !window.pending(),
                heat_percent, cool_percent);
-           const bool fan_only = explicit_fan_only || hourly_circulation ||
-               ((heating || cooling) && zone_call &&
-                (!sensors_agree || room_call_blocked_by_hallway));
            const int fan_percent = mismatch_circulation ? 30 :
-               ((fan_only || dehumidification_percent > 0)
+               ((independent_fan || hourly_circulation)
                    ? static_cast<int>(roundf(id(fan_only_demand_percent).state)) : 0);
            // ClimateTalk fan mode 0 is manual; run the blower during fan-only or
            // dehumidification requests (humidity demand requires airflow).
@@ -409,6 +410,7 @@ script:
            constexpr int demand_window_minutes = 2;
            const bool fan_accepted =
                id(comfortnet_id).furnace_set_fan_demand(0, fan_percent, demand_window_minutes);
+           if (fan_accepted) fan_runtime.track_top_up(now, hourly_circulation && fan_percent > 0);
           // MDI 0x62 is Dry, not cooling. Send zero only to clear a prior
           // accepted nonzero request (mode exit, humidity met, or interlock).
           const bool send_dry = dehumidification_percent > 0 || id(dry_demand_was_queued);
@@ -433,11 +435,13 @@ script:
                (!send_dry || dry_accepted);
            ESP_LOGI("hvac_supervisor",
                     "direction=%s pid_heat_pct=%.1f pid_cool_pct=%.1f room_status=%s room_id=%d room_pct=%d "
-                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d supply_guard=%s cycle_blocked=%d",
+                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d supply_guard=%s cycle_blocked=%d "
+                    "hourly_fan=%d hourly_fan_unconfirmed=%d",
                     heating ? "heat" : (cooling ? "cool" : "none"),
                     id(pid_heat_demand) * 100.0f, id(pid_cool_demand) * 100.0f,
                     room_status, winning_zone, max_zone_req, heat_percent, cool_percent,
-                    fan_percent, dehumidification_percent, send_dry, commands_accepted, supply_reason, cycle_blocked);
+                    fan_percent, dehumidification_percent, send_dry, commands_accepted, supply_reason, cycle_blocked,
+                    hourly_circulation && fan_percent > 0, fan_runtime.top_up_unconfirmed());
            // Use the final vector, not climate action. Exclude companion overrides,
            // even if an override happens to request all zeros on this pass.
            id(check_thermal_observation_inputs).execute();

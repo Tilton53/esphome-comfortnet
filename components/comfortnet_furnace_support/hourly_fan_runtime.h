@@ -21,6 +21,7 @@ class Runtime {
   static constexpr uint32_t HOUR_MS = 60 * MINUTE_MS;
   // Status is normally polled every 10 s. Never extrapolate through a bus outage.
   static constexpr uint32_t MAX_SAMPLE_AGE_MS = 45000;
+  static constexpr uint32_t TOP_UP_PROOF_TIMEOUT_MS = MINUTE_MS;
 
   void observe(uint32_t now, Blower blower) {
     if (!started_) {
@@ -31,6 +32,10 @@ class Runtime {
     advance(now);
     sample_at_ = now;
     blower_ = blower;
+    if (blower == Blower::ON) {
+      top_up_unconfirmed_ = false;
+      top_up_proof_at_ = now;
+    }
   }
 
   bool poll(uint32_t now) {
@@ -42,12 +47,24 @@ class Runtime {
 
   bool last_hour_valid() const { return last_hour_valid_; }
   uint32_t last_hour_ms() const { return last_hour_ms_; }
+  bool top_up_unconfirmed() const { return top_up_unconfirmed_; }
+
+  // Track only locally accepted automatic circulation requests, not independent fan calls.
+  void track_top_up(uint32_t now, bool active) {
+    if (active && !top_up_active_) top_up_proof_at_ = now;
+    top_up_active_ = active;
+  }
 
   bool needs_fan(uint32_t now, float target_minutes, bool circulation_allowed,
                  int heat_percent, int cool_percent) {
     advance(now);
+    if (top_up_active_ && now - top_up_proof_at_ >= TOP_UP_PROOF_TIMEOUT_MS) {
+      // Fresh OFF reports are usable telemetry but do not pay down the runtime deficit.
+      // Don't keep renewing the fan indefinitely. A later ON sample allows another attempt.
+      top_up_unconfirmed_ = true;
+    }
     if (!circulation_allowed || heat_percent > 0 || cool_percent > 0 || !last_hour_valid_ ||
-        !hour_valid_ || !fresh(now) || !(target_minutes > 0 && target_minutes <= 60)) return false;
+        !hour_valid_ || !fresh(now) || top_up_unconfirmed_ || !(target_minutes > 0 && target_minutes <= 60)) return false;
     // Runtime in this hour, including thermal calls, pays off the previous hour's deficit.
     return last_hour_ms_ + runtime_ms_ < static_cast<uint32_t>(target_minutes * MINUTE_MS);
   }
@@ -82,9 +99,12 @@ class Runtime {
   bool hour_valid_{true};
   bool last_hour_valid_{false};
   bool report_pending_{false};
+  bool top_up_active_{false};
+  bool top_up_unconfirmed_{false};
   Blower blower_{Blower::UNKNOWN};
   uint32_t cursor_{0};
   uint32_t sample_at_{0};
+  uint32_t top_up_proof_at_{0};
   uint32_t elapsed_ms_{0};
   uint32_t runtime_ms_{0};
   uint32_t last_hour_ms_{0};

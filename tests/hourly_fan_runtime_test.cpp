@@ -68,6 +68,37 @@ int main() {
   assert(runtime.poll(5 * hour));
   assert(runtime.last_hour_valid() && runtime.last_hour_ms() == 0);
 
+  // Fresh OFF reports never pay down the deficit. Renewals must not keep the
+  // request alive forever, even when the reported status itself is valid.
+  Runtime unconfirmed;
+  samples(unconfirmed, 0, hour, off);
+  for (uint32_t t = hour; t < hour + minute; t += 15000) {
+    unconfirmed.observe(t, off);
+    assert(unconfirmed.needs_fan(t, 10, true, 0, 0));
+    unconfirmed.track_top_up(t, true);
+  }
+  unconfirmed.observe(hour + minute, off);
+  assert(!unconfirmed.needs_fan(hour + minute, 10, true, 0, 0));
+  assert(unconfirmed.top_up_unconfirmed());
+  unconfirmed.track_top_up(hour + minute, false);
+  samples(unconfirmed, hour + minute, 2 * hour, off);
+  assert(!unconfirmed.needs_fan(2 * hour, 10, true, 0, 0));
+  assert(unconfirmed.last_hour_valid() && unconfirmed.last_hour_ms() == 0);
+
+  // Later physical blower operation clears the block. Confirmed top-up can
+  // run beyond the proof timeout and still stops at the original deficit.
+  unconfirmed.observe(2 * hour, heat);
+  assert(!unconfirmed.top_up_unconfirmed());
+  assert(!unconfirmed.needs_fan(2 * hour, 2, true, 40, 0));
+  assert(unconfirmed.needs_fan(2 * hour, 2, true, 0, 0));
+  unconfirmed.track_top_up(2 * hour, true);
+  const uint32_t past_timeout = 2 * hour + minute + 10000;
+  samples(unconfirmed, 2 * hour, past_timeout, fan);
+  assert(unconfirmed.needs_fan(past_timeout, 2, true, 0, 0));
+  samples(unconfirmed, past_timeout, 2 * hour + 2 * minute, fan);
+  assert(!unconfirmed.needs_fan(2 * hour + 2 * minute, 2, true, 0, 0));
+  assert(!unconfirmed.top_up_unconfirmed());
+
   // A sample interval straddling the exact hour boundary is split, even on millis() wrap.
   Runtime wrapped;
   const uint32_t start = std::numeric_limits<uint32_t>::max() - hour / 2;

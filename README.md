@@ -185,6 +185,10 @@ shortfall. The controller never changes the selected mode to run circulation.
 There is no automatic top-up in Off, Dry, manual Fan Only, or during autotune.
 An hour with a gap in usable blower telemetry is reported as unknown rather than
 zero; automatic top-up requires a complete preceding hour and fresh telemetry.
+If the supervisor requests a top-up but blower status and airflow do not confirm
+operation within one minute, it stops automatic circulation and logs
+`hourly_fan_unconfirmed=1`. A later report of blower operation clears the block.
+The timeout does not interrupt independent fan or heat/cool requests.
 
 ## Shadow room requests
 
