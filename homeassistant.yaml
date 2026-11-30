@@ -43,14 +43,17 @@ substitutions:
   # comfortnet_allow_manual_furnace_commands: "false"
   pid_autotune_fixed_open_heat_commissioned: "true"
 
-  # Main PID: examples use the shared defaults. Temperature steps and
-  # deadband thresholds here are in °C, regardless of the °F room inputs.
-  # pid_visual_temperature_step: "0.5"
-  # pid_kp: "0.4"
-  # pid_ki: "0.00015"
-  # pid_kd: "0.0"
-  # pid_deadband_threshold_low: "-0.05"
-  # pid_deadband_threshold_high: "0.1"
+  pid_visual_temperature_step: "0.5"
+  pid_kp: "0.4"
+  pid_ki: "0.00015"
+  pid_kd: "0.0"
+  pid_deadband_threshold_low: "-0.3"
+  pid_deadband_threshold_high: "0.3"
+
+  # Optional initial values for the saved Home Assistant controls.
+  hvac_min_off_minutes: "10"
+  pid_min_heat_percent: "35"
+  pid_min_cool_percent: "35"
 
 packages:
   furnace:
@@ -79,3 +82,7 @@ ota:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+
+number:
+  - id: !extend fan_only_demand_percent
+    initial_value: 35

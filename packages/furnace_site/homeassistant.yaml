@@ -32,6 +32,10 @@ substitutions:
   hallway_humidity_entity: sensor.home_humidity
   thermal_max_supervisor_gap_ms: "30000"  # Observation only; nominal ticks are 15s.
 
+  hvac_min_off_minutes: "5"
+  pid_min_heat_percent: "15"
+  pid_min_cool_percent: "15"
+
   # Single source for the PID configuration and its Home Assistant history sensors.
   # Temperature values here are in Celsius; deadband thresholds are differences.
   pid_visual_min_temperature: "10"
@@ -86,6 +90,7 @@ packages:
     interval: []
   autotune: !include autotune.yaml
   supervisor: !include supervisor.yaml
+  thermal_cycle_settings: !include thermal_cycle_settings.yaml
   pid_climate: !include pid_climate.yaml
   commissioning: !include commissioning.yaml
   hourly_fan_runtime: !include hourly_fan_runtime.yaml

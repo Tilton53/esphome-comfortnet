@@ -130,6 +130,30 @@ The shared package loads these YAML files from the selected repository revision:
 The supervisor remains the single ComfortNet demand writer for this thermostat
 configuration. The other packages provide inputs, controls, and diagnostics.
 
+### Heat/cool cycle protection and PID cutoffs
+
+The controller exposes three saved Home Assistant configuration numbers:
+
+| Control | Default | Initial-value substitution |
+| --- | --- | --- |
+| Minimum Heating and Cooling Off Time | 5 min | `hvac_min_off_minutes` |
+| PID Minimum Heat Demand | 15% | `pid_min_heat_percent` |
+| PID Minimum Cool Demand | 15% | `pid_min_cool_percent` |
+
+The off timer starts at boot and restarts when the controller accepts a zero
+demand after heating or cooling. It blocks new heat/cool calls, including mode
+reversals, but never holds a call on. The timer tracks local command acceptance,
+not verified equipment stop time, and does not replace onboard protection.
+Fan and Dry requests are unaffected. A commissioned relay autotune trial must
+wait for the lockout before starting but manages its own pulses once active.
+
+The cutoffs apply to raw PID output before rounding and before independent
+room demand is combined. A PID value below its cutoff contributes no positive
+demand; zero-demand frames can still clear active leases. Existing safety and
+near-target limits still apply. Set a control to 0 to disable its timer or cutoff.
+Use the optional substitutions in [homeassistant.yaml](homeassistant.yaml:53)
+to change initial values; saved Home Assistant settings take precedence.
+
 ### Hourly fan circulation
 
 In Home Assistant, set **Minimum Fan Runtime per Hour** to 0–60 minutes. The

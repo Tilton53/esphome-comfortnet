@@ -71,6 +71,11 @@ script:
           auto &trial = manual_autotune::session();
           auto &window = manual_autotune::start_window();
           const uint32_t now = millis();
+          static thermal_cycle_guard::Guard cycle(now);
+          cycle.tick(now);
+          const float off_minutes = id(hvac_min_off_minutes).state;
+          const uint32_t minimum_off_ms = std::isfinite(off_minutes)
+              ? static_cast<uint32_t>(off_minutes * 60000.0f) : ${hvac_min_off_minutes} * 60000U;
           auto next = StartWindow::Next::WAIT;
           if (start_trial || stop_trial || window.pending()) {
             const float target = id(furnace_climate).target_temperature;
@@ -127,13 +132,15 @@ script:
                 details.supply == supply_heat_guard::Status::OK,
                 cn->primary_active() && status.valid && details.board_age < manual_autotune::BOARD_MAX_AGE_MS,
                 status.fault, status.competing,
-                id(trial_nominal_idle) && !id(dry_demand_was_queued),
+                id(trial_nominal_idle) && !id(dry_demand_was_queued) && !cycle.off_time_pending(now, minimum_off_ms),
                 target, hallway_f, status.heat_actual, status.heat_requested, status.cool_actual,
                 id(home_assistant_api_connected), ${comfortnet_primary_mode}, cn->primary_active(), cn->primary_conflict()};
             if (next == StartWindow::Next::ATTEMPT) {
               const auto gate = trial.start(in, ${pid_autotune_fixed_open_heat_commissioned});
               window.finish_attempt(gate);
               details.describe(gate, in, detail, sizeof(detail));
+              if (gate == StartGate::LOCAL_BUSY && cycle.off_time_pending(now, minimum_off_ms))
+                std::snprintf(detail, sizeof(detail), "Minimum heat/cool off time has not elapsed");
               publish_start(gate == StartGate::NONE ? "started" : window.pending() ? "retry pending" :
                             manual_autotune::retryable(gate) ? "timed out" : "rejected; no retry", gate == StartGate::NONE);
               if (window.pending()) {
@@ -153,10 +160,13 @@ script:
               const bool fan = cn->furnace_set_fan_demand(0, 0, 1);
               const bool heat = cn->furnace_set_demand(comfortnet::CommandType::HEAT_DEMAND, heat_pct, 1);
               const bool cool = cn->furnace_set_demand(comfortnet::CommandType::COOL_DEMAND, 0, 1);
+              // The commissioned relay trial controls its own pulses. Track its last stop for normal restart.
+              cycle.observe(now, heat_pct, heat, 0, cool);
               const bool accepted = fan && heat && cool;
               if (!accepted && trial.active()) {
                 trial.stop(manual_autotune::Record::COMMAND_REJECTED);
-                cn->furnace_set_demand(comfortnet::CommandType::HEAT_DEMAND, 0, 1);
+                const bool stopped = cn->furnace_set_demand(comfortnet::CommandType::HEAT_DEMAND, 0, 1);
+                cycle.observe(now, 0, stopped, 0, false);
               }
               trial.after_recovery_zero(in, accepted);
               cn->set_trial_demand_guard(trial.owns_demands());
@@ -291,10 +301,9 @@ script:
                 room_call_blocked_by_hallway = true;
               }
             } else {
-              const int pid_pct = static_cast<int>(roundf(id(pid_heat_demand) * 100.0f));
               heat_percent = automatic_mode
                   ? static_cast<int>(fminf(100.0f, (target_f - hallway_f) * 20.0f))
-                  : pid_pct;
+                  : thermal_cycle_guard::pid_percent(id(pid_heat_demand), id(pid_min_heat_percent).state);
               if (zone_call) {
                 for (int i = 0; i < 4; i++) {
                   if (!isnan(zone_temps[i]) && zone_temps[i] < target_f - room_deadband) {
@@ -323,7 +332,7 @@ script:
             } else {
               cool_percent = automatic_mode
                   ? static_cast<int>(fminf(100.0f, (hallway_f - target_f) * 20.0f))
-                  : static_cast<int>(roundf(id(pid_cool_demand) * 100.0f));
+                  : thermal_cycle_guard::pid_percent(id(pid_cool_demand), id(pid_min_cool_percent).state);
               if (zone_call) {
                 for (int i = 0; i < 4; i++) {
                   if (!isnan(zone_temps[i]) && zone_temps[i] > target_f + room_deadband) {
@@ -364,6 +373,23 @@ script:
             cool_percent = 0;
           }
 
+           // Apply the supply and cycle guards before choosing whether to circulate air.
+           const float max_supply_c = id(max_supply_temp_c).state;
+           auto &supply_probe = supply_heat_guard::dallas_supply();
+           const auto supply_status = supply_probe.status(millis(), max_supply_c);
+           const char *supply_reason = supply_heat_guard::reason(supply_status);
+           if (heat_percent > 0 && supply_status != supply_heat_guard::Status::OK) {
+             const int limited_heat = supply_probe.limit(heat_percent, supply_status, max_supply_c);
+             ESP_LOGW("safety_limit", "Supply guard %s (%.1f C, limit %.1f C): heat %d%% -> %d%%",
+                      supply_reason, id(dallas_supply_temp).state, max_supply_c, heat_percent, limited_heat);
+             heat_percent = limited_heat;
+           }
+           const bool cycle_blocked = cycle.inhibit(heat_percent, cool_percent, now, minimum_off_ms);
+           if (cycle_blocked) {
+             heat_percent = 0;
+             cool_percent = 0;
+           }
+
           // Fan-only override always runs the blower. A blocked zone request
           // also runs the blower but leaves both thermal demands at zero.
            // Hourly circulation is lowest priority and never changes the selected mode.
@@ -395,21 +421,11 @@ script:
               id(dry_demand_was_queued) = dehumidification_percent > 0;
             }
           }
-           // Guard the heat command after all request sources/near-target limits.
-           const float max_supply_c = id(max_supply_temp_c).state;
-           auto &supply_probe = supply_heat_guard::dallas_supply();
-           const auto supply_status = supply_probe.status(millis(), max_supply_c);
-           const char *supply_reason = supply_heat_guard::reason(supply_status);
-           if (heat_percent > 0 && supply_status != supply_heat_guard::Status::OK) {
-             const int limited_heat = supply_probe.limit(heat_percent, supply_status, max_supply_c);
-             ESP_LOGW("safety_limit", "Supply guard %s (%.1f C, limit %.1f C): heat %d%% -> %d%%",
-                      supply_reason, id(dallas_supply_temp).state, max_supply_c, heat_percent, limited_heat);
-             heat_percent = limited_heat;
-           }
            const bool heat_accepted = id(comfortnet_id).furnace_set_demand(
                comfortnet::CommandType::HEAT_DEMAND, heat_percent, demand_window_minutes);
            const bool cool_accepted = id(comfortnet_id).furnace_set_demand(
                comfortnet::CommandType::COOL_DEMAND, cool_percent, demand_window_minutes);
+           cycle.observe(now, heat_percent, heat_accepted, cool_percent, cool_accepted);
            id(trial_nominal_idle) = fan_accepted && heat_accepted && cool_accepted &&
                fan_percent == 0 && heat_percent == 0 && cool_percent == 0 && dehumidification_percent == 0;
            // Local queue/cache acceptance, never a furnace acknowledgment.
@@ -417,11 +433,11 @@ script:
                (!send_dry || dry_accepted);
            ESP_LOGI("hvac_supervisor",
                     "direction=%s pid_heat_pct=%.1f pid_cool_pct=%.1f room_status=%s room_id=%d room_pct=%d "
-                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d supply_guard=%s",
+                    "heat_pct=%d cool_pct=%d fan_pct=%d dry_pct=%d dry_sent=%d local_accepted=%d supply_guard=%s cycle_blocked=%d",
                     heating ? "heat" : (cooling ? "cool" : "none"),
                     id(pid_heat_demand) * 100.0f, id(pid_cool_demand) * 100.0f,
                     room_status, winning_zone, max_zone_req, heat_percent, cool_percent,
-                    fan_percent, dehumidification_percent, send_dry, commands_accepted, supply_reason);
+                    fan_percent, dehumidification_percent, send_dry, commands_accepted, supply_reason, cycle_blocked);
            // Use the final vector, not climate action. Exclude companion overrides,
            // even if an override happens to request all zeros on this pass.
            id(check_thermal_observation_inputs).execute();
