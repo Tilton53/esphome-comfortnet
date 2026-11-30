@@ -1,10 +1,10 @@
 # esphome-comfortnet [![Made for ESPHome](https://img.shields.io/badge/Made_for-ESPHome-black?logo=esphome)](https://esphome.io)
 
-This [ESPHome](https://esphome.io) package enables local control of a ComfortNet compatible appliance, such as Daikin, Goodman and Amana HVAC, and creates entities in Home Assistant to control and monitor these devices. This package provides more detailed and reliable sensors than Daikin's (or other manufacturer's) cloud-based [DaikinSkyport](https://github.com/apetrycki/daikinskyport) available in HACS, and does so without any requirement for internet access by accessing the device either via its RJ11 diagnostics port, or via the 1/2/R/C thermostat connection, depending on device model.
+This [ESPHome](https://esphome.io) external component monitors and controls compatible ComfortNet HVAC equipment over the local ClimateTalk RS-485 bus. Depending on the equipment, connect through the RJ-11 diagnostic port or the 1/2/R/C thermostat terminals. Once installed, the firmware exposes entities and commands through the ESPHome API without requiring a vendor cloud connection. Git-backed builds still need access to GitHub to fetch their dependencies.
 
 This package and the DaikinSkyport integration can coexist if desired.
 
-As this is heavily inspired by [ESPHome-Econet](https://github.com/esphome-econet/esphome-econet), much of the setup is the same, however Econet will need to be swapped with ComfortNet.
+For changes by revision, see the [changelog](changelog.md). This project was inspired by [ESPHome-Econet](https://github.com/esphome-econet/esphome-econet), but the protocols and firmware are not interchangeable.
 
 ## Protocol Resources
 
@@ -12,13 +12,13 @@ As this is heavily inspired by [ESPHome-Econet](https://github.com/esphome-econe
 [Net485](https://github.com/kpishere/Net485) was an invaluable resource in getting an idea of a real implementation of the ClimateTalk protocol.
 Thank you to [rrmayer's ClimateTalk documentation](https://github.com/rrmayer/climate-talk-web-api/tree/master/docs/spec) for being maybe the last place on the internet where old Climate Talk documentation is available.
 
-## Supported Daikin Hardware
+## Equipment compatibility
 
-Theoretically, modern Daikin, Goodman and Amana HVAC Systems should work (and potentially other major brands that use a variant of ClimateTalk 2.0), however this is only tested on Daikin One+ so far.
+The repository includes equipment packages for thermostats, furnaces, and heat pumps. These are not a model compatibility list: supported commands and telemetry depend on the specific board and ComfortNet implementation. The base package joins an existing coordinator by default. Experimental primary mode uses a Goodman-specific profile; it is not a generic ClimateTalk coordinator. See the [coordinator design notes](docs/coord-primary.md) for protocol details and use the configuration defaults documented below.
 
 ## Required ESPHome Hardware
 
-All that's needed to run ESPHome-ComfortNet is an ESP32 or ESP8266 microcontroller, an RS485 interface, either a phone cord or some wires and ingenuity to hook it up to your ComfortNet appliance and a USB-C charger to power it. For simplicity, we recommend the M5Stack K045 Kit, which includes both the ESP32 & RS485 components in a simple package.
+For the supplied configurations, use an ESP32 with an RS-485 interface, suitable wiring for your equipment, and a power supply rated for the ESP hardware. The M5Stack K045 is one example of a kit that combines an ESP32 and an RS-485 interface. Check the board and UART pins before building.
 
 Be warned that certain HVAC board models (like the Emerson PCBKF105) don't seem to have fully wired debug ports, and may require wiring straight to the thermostat lines, either by splicing them, or hooking into the connections (such as wirenuts) inside the HVAC.
 
@@ -53,31 +53,37 @@ As defined in 7.2 Transmission Bus Stability, it is generally recommended to con
 
 ## Device Framework
 
-This has been built primarily with ESP-IDF in mind, however it will also run on the Arduino framework, albeit with some downsides. Persistent MAC addresses are not implemented at the moment, nor are they configurable, so the Arduino framework will randomly generate a new MAC at each restart. Additionally, random number generation on modern ESP32 chips should be significantly more random than Arduino PRNG.
+The committed examples target ESP32 with ESP-IDF. The C++ component also has Arduino code paths, but this repository does not ship an ESP8266 configuration. ESP8266 or Arduino setups need their own board, framework, and UART configuration.
 
 ## Software Installation
 
-ESPHome-ComfortNet requires ESPHome 2026.11.0 or newer.
+Choose the entry point that matches how you intend to use the controller:
+
+| Entry point | Use | ESPHome minimum |
+| --- | --- | --- |
+| [`example-local.yaml`](example-local.yaml) | Standalone integration using local code and the thermostat, furnace, and heat-pump packages. Include only the equipment packages you need. | 2026.11.0 |
+| [`homeassistant.yaml`](homeassistant.yaml) | Git-backed furnace thermostat with site-specific PID, probes, and Home Assistant inputs. Review its primary-mode and autotune settings before building. | 2026.11.1 |
+| [`homeassistant-local.yaml`](homeassistant-local.yaml) | Local development version of the furnace thermostat. Uses the shared defaults rather than the site overrides in the Git-backed example. | 2026.11.1 |
 
 For alternative software installation methods and details on how to customize your configuration, check out [the ESPHome-Econet detailed Software Configuration and Installation Guide on their wiki](https://github.com/esphome-econet/esphome-econet/wiki/Initial-ESPHome%E2%80%90econet-Software-Configuration-and-Installation). Please make sure to replace any references to ESPHome-Econet with ESPHome-ComfortNet though!
 
 ## ClimateTalk command services
 
-The base package registers the following Home Assistant API services. These are low-level ClimateTalk commands; only call them for equipment that supports the requested function. Setpoints are integer Fahrenheit values. System mode values are `0` = off, `1` = cool, `2` = auto, `3` = heat, and `4` = backup heat. Thermostat fan-key state is `0` = auto or `1` = manual; `demand` is the one-byte value required by the protocol for manual selection.
+The [base package](comfortnet_base.yaml#L44) registers the following Home Assistant API services. These are low-level ClimateTalk commands; only call them for equipment that supports the requested function. The furnace thermostat package rejects manual furnace demand calls by default because its supervisor owns demand. Setpoints are integer Fahrenheit values. System mode values are `0` = off, `1` = cool, `2` = auto, `3` = heat, and `4` = backup heat. Thermostat fan-key state is `0` = auto or `1` = manual; `demand` is the one-byte value required by the protocol for manual selection.
 
 | Service | Arguments | Purpose |
 | --- | --- | --- |
-| [`thermostat_set_heat_setpoint`](comfortnet_base.yaml:40) | `temperature_f` | Set thermostat heat setpoint (40–100 °F). |
-| [`thermostat_set_cool_setpoint`](comfortnet_base.yaml:45) | `temperature_f` | Set thermostat cool setpoint (40–100 °F). |
-| [`thermostat_set_system_mode`](comfortnet_base.yaml:50) | `mode` | Change thermostat operating mode. |
-| [`thermostat_set_fan_key`](comfortnet_base.yaml:55) | `state`, `demand` | Select automatic or manual thermostat fan operation. |
-| [`thermostat_set_hold_override`](comfortnet_base.yaml:61) | `enabled` | Enable or disable thermostat hold override. |
-| [`furnace_set_heat_demand`](comfortnet_base.yaml:66) | `demand_percent`, `duration_minutes` | Issue furnace heat demand. |
-| [`furnace_set_cool_demand`](comfortnet_base.yaml:74) | `demand_percent`, `duration_minutes` | Issue furnace cool demand. |
-| [`furnace_set_backup_heat_demand`](comfortnet_base.yaml:82) | `demand_percent`, `duration_minutes` | Issue backup-heat demand. |
-| [`furnace_set_defrost_heat_demand`](comfortnet_base.yaml:90) | `demand_percent`, `duration_minutes` | Issue defrost-heat demand. |
-| [`furnace_set_aux_heat_demand`](comfortnet_base.yaml:98) | `demand_percent`, `duration_minutes` | Issue auxiliary-heat demand. |
-| [`furnace_set_fan_demand`](comfortnet_base.yaml:106) | `mode`, `demand_percent`, `duration_minutes` | Issue timed furnace fan demand. |
+| `thermostat_set_heat_setpoint` | `temperature_f` | Set thermostat heat setpoint (40–100 °F). |
+| `thermostat_set_cool_setpoint` | `temperature_f` | Set thermostat cool setpoint (40–100 °F). |
+| `thermostat_set_system_mode` | `mode` | Change thermostat operating mode. |
+| `thermostat_set_fan_key` | `state`, `demand` | Select automatic or manual thermostat fan operation. |
+| `thermostat_set_hold_override` | `enabled` | Enable or disable thermostat hold override. |
+| `furnace_set_heat_demand` | `demand_percent`, `duration_minutes` | Issue furnace heat demand. |
+| `furnace_set_cool_demand` | `demand_percent`, `duration_minutes` | Issue furnace cool demand. |
+| `furnace_set_backup_heat_demand` | `demand_percent`, `duration_minutes` | Issue backup-heat demand. |
+| `furnace_set_defrost_heat_demand` | `demand_percent`, `duration_minutes` | Issue defrost-heat demand. |
+| `furnace_set_aux_heat_demand` | `demand_percent`, `duration_minutes` | Issue auxiliary-heat demand. |
+| `furnace_set_fan_demand` | `mode`, `demand_percent`, `duration_minutes` | Issue timed furnace fan demand. |
 
 Demand commands accept 0–100 percent and a 1–15 minute refresh duration. Fan-demand modes are `0` = manual, `1` = cooling, `2` = heating, `3` = auxiliary heat, `4` = emergency heat, and `5` = defrost. Demand commands are temporary requests to the equipment, not substitutes for the thermostat's normal mode/setpoint controls; the equipment may reject unsupported requests.
 
@@ -90,6 +96,13 @@ directory (next to your existing `secrets.yaml`). Use ESPHome **2026.11.1** or
 later; the workflow was tested with 2026.11.1. No repository checkout, package
 YAML, or C++ headers are needed in the device directory.
 
+> **Review before flashing:** The published site example inherits experimental
+> primary mode and explicitly opts into fixed-open heat autotune commissioning.
+> Set `comfortnet_primary_mode: "false"` if an existing coordinator owns the
+> bus. Set `pid_autotune_fixed_open_heat_commissioned: "false"` unless your site
+> meets the [commissioning prerequisites](#manual-pid-autotune-in-home-assistant).
+> Leave manual furnace demand commands disabled when using this supervisor.
+
 1. Keep `wifi_ssid`, `wifi_password`, and
    `comfortnet_furnace__encryption_key` in the device directory's
    `secrets.yaml`. Reuse the existing API key for an existing device. Do not
@@ -100,24 +113,26 @@ YAML, or C++ headers are needed in the device directory.
    `after_cleaner_probe_address`, and `supply_probe_address` to match the site.
    Set `hallway_temperature_entity`, `hallway_humidity_entity`, and
    `room_1_entity` through `room_4_entity` for your Home Assistant sources.
+   Imported temperatures must be delivered in °F and humidity in percent.
    `pid_kp`, `pid_ki`, and `pid_kd` are optional gain overrides; they also drive
    the matching read-only History sensors. The [shared package defaults](packages/furnace_site/homeassistant.yaml)
    retain the original example's settings, including its experimental primary
    mode. Review `comfortnet_primary_mode` for your installation; don't enable
    primary mode on a shared bus with another coordinator.
-3. Keep the published commit SHA in [`comfortnet_repo.ref`](homeassistant.yaml:6)
-   or replace it with another full SHA after validating that revision. Both the
-   YAML package and C++ components use this setting. To track a branch such as
-   `main`, keep both refresh intervals at `0s` so ESPHome checks both sources
-   on each run. The fetches are independent, so use a full SHA if both sources
-   must always come from the same revision.
+3. The published example sets [`comfortnet_repo.ref`](homeassistant.yaml#L6) to
+   `main`, with `refresh: 0s` for both the remote YAML package and the external
+   components. ESPHome checks both sources on each run. To make builds
+   reproducible, replace `main` with a validated full commit SHA. The fetches
+   are independent, so a moving branch does not guarantee matching revisions.
 4. Run `esphome config homeassistant.yaml` and `esphome compile homeassistant.yaml`
    (or validate and build in ESPHome Device Builder) before considering an install.
 
 For working-tree development, use [`homeassistant-local.yaml`](homeassistant-local.yaml)
 from the repository root with a local `secrets.yaml`. It loads the same shared
-configuration and components without fetching them from Git. Both entry points
-are for the same default device; use only one in an ESPHome device directory.
+configuration and components without fetching them from Git, but does not
+inherit the Git-backed example's overrides. Copy any site overrides you want
+to exercise into your local configuration. Both entry points default to the
+same device name; use only one for that device.
 
 The shared package loads these YAML files from the selected repository revision:
 
@@ -125,7 +140,7 @@ The shared package loads these YAML files from the selected repository revision:
 | --- | --- |
 | Sensors and history | [Hallway inputs](packages/furnace_site/hallway_inputs.yaml), [duct and thermostat sensors](packages/furnace_site/duct_and_thermostat_sensors.yaml), [PID history](packages/furnace_site/pid_history.yaml), [thermal diagnostics](packages/furnace_site/thermal_diagnostics.yaml), [controller diagnostics](packages/furnace_site/controller_diagnostics.yaml) |
 | Climate and commissioning | [PID climate and outputs](packages/furnace_site/pid_climate.yaml), [manual autotune](packages/furnace_site/autotune.yaml), [commissioning controls and damper placeholders](packages/furnace_site/commissioning.yaml) |
-| Demand and schedules | [Central supervisor](packages/furnace_site/supervisor.yaml), [hourly fan circulation](packages/furnace_site/hourly_fan_runtime.yaml) |
+| Demand and schedules | [Central supervisor](packages/furnace_site/supervisor.yaml), [cycle and cutoff settings](packages/furnace_site/thermal_cycle_settings.yaml), [hourly fan circulation](packages/furnace_site/hourly_fan_runtime.yaml) |
 
 The supervisor remains the single ComfortNet demand writer for this thermostat
 configuration. The other packages provide inputs, controls, and diagnostics.
@@ -134,11 +149,11 @@ configuration. The other packages provide inputs, controls, and diagnostics.
 
 The controller exposes three saved Home Assistant configuration numbers:
 
-| Control | Default | Initial-value substitution |
-| --- | --- | --- |
-| Minimum Heating and Cooling Off Time | 5 min | `hvac_min_off_minutes` |
-| PID Minimum Heat Demand | 15% | `pid_min_heat_percent` |
-| PID Minimum Cool Demand | 15% | `pid_min_cool_percent` |
+| Control | Shared default | Git-backed site override | Initial-value substitution |
+| --- | --- | --- | --- |
+| Minimum Heating and Cooling Off Time | 5 min | 10 min | `hvac_min_off_minutes` |
+| PID Minimum Heat Demand | 15% | 35% | `pid_min_heat_percent` |
+| PID Minimum Cool Demand | 15% | 35% | `pid_min_cool_percent` |
 
 The off timer starts at boot and restarts when the controller accepts a zero
 demand after heating or cooling. It blocks new heat/cool calls, including mode
@@ -151,7 +166,7 @@ The cutoffs apply to raw PID output before rounding and before independent
 room demand is combined. A PID value below its cutoff contributes no positive
 demand; zero-demand frames can still clear active leases. Existing safety and
 near-target limits still apply. Set a control to 0 to disable its timer or cutoff.
-Use the optional substitutions in [homeassistant.yaml](homeassistant.yaml:53)
+Use the substitutions in [`homeassistant.yaml`](homeassistant.yaml#L53)
 to change initial values; saved Home Assistant settings take precedence.
 
 ### Hourly fan circulation
@@ -208,10 +223,6 @@ or control. Before authorizing any closures, qualified HVAC commissioning must v
 airflow and total external static pressure against manufacturer limits at the worst authorized damper
 combination and across the applicable operating stages. One open room or an unverified CFM reading
 alone does not establish airflow safety.
-
-## Contributing to ESPHome ComfortNet
-
-Contributions to the ESPHome-comfortnet are welcome and encouraged! If you're looking to help out and need inspiration, please check out [the list of open issues](https://github.com/esphome-comfortnet/esphome-comfortnet/issues).
 
 ## Supply heat protection and autotune verification
 
@@ -277,9 +288,11 @@ not PID gains. No trial value is written to configuration or promoted.
 
 ### Manual PID autotune in Home Assistant
 
-**Off by default.** The two configuration buttons, **Start PID Autotune**
-and **Stop PID Autotune**, are present even when Start is gated. Boot, API
-connect, and a restored thermostat mode or setpoint cannot start a trial.
+**Manual start only.** The shared furnace package disables commissioning by
+default; the Git-backed site example explicitly enables it. The two
+configuration buttons, **Start PID Autotune** and **Stop PID Autotune**, are
+present even when Start is gated. Boot, API connect, and a restored thermostat
+mode or setpoint cannot start a trial.
 Use [homeassistant-local.yaml](homeassistant-local.yaml) to test unpublished
 changes from the working tree. The Git-backed [homeassistant.yaml](homeassistant.yaml)
 can only fetch a published revision; keep the package and component on the
@@ -365,24 +378,41 @@ preference recovery, separate from the original stock PID lifecycle fixture.
 Host tests and a firmware compile are not tests of ComfortNet bus timing,
 physical airflow, lease enforcement or actual furnace shutdown.
 
-Contributors will want to install esphome and pre-commit, then install pre-commit hooks for your forked repo:
+## Contributing
+
+Report issues on the [GitHub issue tracker](https://github.com/Tilton53/esphome-comfortnet/issues). From the repository root, install the development requirements and pre-commit hooks:
 
 ```bash
-pip install -U esphome pre-commit  # Install required python packages
-cd esphome-comfortnet  # CD into the directory where you cloned your forked esphome-comfortnet repo
-pre-commit install  # Enable pre-commit hooks to run prior to any commit
+python -m pip install -r requirements.txt
+pre-commit install
 ```
 
 ### Testing Local Changes
 
 The esphome CLI can be used to compile and install changes to YAML and/or code via the `esphome config|compile|run` commands. The provided `example-local.yaml` file provides a simple example of how to build with all local changes like this; just add a `secrets.yaml` file to the root of your checked-out repo and run `esphome compile example-local.yaml` to test compilation of your configuration and code changes. You can use the `esphome config example-local.yaml` command to see the results of any config updates, or the `esphome run example-local.yaml` command to deploy your changes to an ESPHome-capable device over Wi-Fi or USB.
 
-When using a remote external component, ESPHome may continue using its cached checkout for up to a day. If a build still reports the removed `format_hex_pretty` helper, force an external-component refresh (set its `refresh` option to `always`) or compile the local checkout with `example-local.yaml`.
+For the furnace site logic, the standalone C++ tests cover room shadow requests, the supply heat guard, hourly fan runtime, and the thermal cycle guard. From the repository root with a C++20 compiler:
+
+```sh
+(
+  set -eu
+  build_dir=$(mktemp -d)
+  trap 'rm -rf "$build_dir"' EXIT
+  for src in tests/*_test.cpp; do
+    c++ -std=c++20 "$src" -o "$build_dir/test"
+    "$build_dir/test"
+  done
+)
+```
+
+Run the separate [native autotune checks](#run-the-native-only-autotune-checks) with the exact ESPHome version specified there. Neither test path deploys firmware or verifies physical equipment behavior.
 
 ## License
 
 ESPHome-ComfortNet
-Copyright (C) 2025  PseudoResonance
+Copyright (C) 2025 PseudoResonance
+
+Copyright (C) 2026 Tilton53
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
