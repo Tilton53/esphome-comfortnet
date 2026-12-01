@@ -1,4 +1,23 @@
 sensor:
+  # Buffered PID outputs, before the supervisor applies cutoffs, room requests, or guards.
+  - platform: template
+    name: "PID Heat Demand"
+    entity_category: diagnostic
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(pid_heat_demand) * 100.0f;
+
+  - platform: template
+    name: "PID Cool Demand"
+    entity_category: diagnostic
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(pid_cool_demand) * 100.0f;
+
   # Read-only configuration snapshots for Home Assistant Recorder.
   # Keep the temperature-related values in °C, including steps and offsets.
   - !include
