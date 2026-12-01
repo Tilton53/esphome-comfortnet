@@ -18,6 +18,16 @@ sensor:
     update_interval: 60s
     lambda: return id(pid_cool_demand) * 100.0f;
 
+  # Signed integral contribution before output averaging and supervisor limits.
+  - platform: template
+    name: "PID Integral Term"
+    entity_category: diagnostic
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(furnace_climate).get_integral_term() * 100.0f;
+
   # Read-only configuration snapshots for Home Assistant Recorder.
   # Keep the temperature-related values in °C, including steps and offsets.
   - !include

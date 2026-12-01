@@ -1,5 +1,12 @@
 # Development entry point: use the working tree, not the published Git revision.
 # Override site settings under substitutions as in homeassistant.yaml.
+substitutions:
+  # Match the site PID trial when building from the working tree.
+  pid_kp: "0.21"
+  pid_ki: "0.0007"
+  pid_deadband_threshold_low: "-0.15"
+  pid_deadband_threshold_high: "0.3"
+
 packages:
   furnace: !include packages/furnace_site/homeassistant.yaml
 
