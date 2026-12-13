@@ -14,7 +14,7 @@ void ComfortnetSensor::setup() {
           ESP_LOGV(TAG, "Callback Sensor: %s Device: 0x%02X Value: %.1f%%", this->sensor_key_.c_str(), datapoint.device_type, std::get<float>(datapoint.data));
           this->publish_state(std::get<float>(datapoint.data));
         } else {
-          ESP_LOGW(TAG, "Callback Sensor: %s received wrong data type %u", datapoint.type);
+          ESP_LOGW(TAG, "Callback Sensor received wrong data type %u", static_cast<unsigned>(datapoint.type));
         }
       }
     });

@@ -102,6 +102,5 @@ esphome:
   min_version: 2026.11.1
   includes:
     - <tuple>
-    - ../../components/comfortnet_furnace_support/hallway_fallback.h
 
 comfortnet_furnace_support:

@@ -1,5 +1,9 @@
 #pragma once
 
+// Conventional include guard for compatibility with legacy include patterns
+#ifndef COMFORTNET_FURNACE_SUPPORT_HALLWAY_FALLBACK_H
+#define COMFORTNET_FURNACE_SUPPORT_HALLWAY_FALLBACK_H
+
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -65,3 +69,5 @@ struct State {
 };
 
 }  // namespace hallway_fallback
+
+#endif  // COMFORTNET_FURNACE_SUPPORT_HALLWAY_FALLBACK_H
