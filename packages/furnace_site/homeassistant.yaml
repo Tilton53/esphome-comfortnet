@@ -50,6 +50,9 @@ substitutions:
   pid_deadband_kp_multiplier: "0.0"  # Prevents proportional bounce near setpoint.
   pid_deadband_ki_multiplier: "0.5"  # Slows integral accumulation inside the deadband.
   pid_deadband_kd_multiplier: "0.0"
+  # Additional symmetric widening of both deadband edges while estimated
+  # return-temperature fallback is active. Units: °C difference.
+  pid_fallback_deadband_widening_c: "0.15"
 
 packages:
   comfortnet_base: !include ../../comfortnet_base.yaml
@@ -99,5 +102,6 @@ esphome:
   min_version: 2026.11.1
   includes:
     - <tuple>
+    - ../../components/comfortnet_furnace_support/hallway_fallback.h
 
 comfortnet_furnace_support:

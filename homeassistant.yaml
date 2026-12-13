@@ -45,7 +45,7 @@ substitutions:
 
   pid_visual_temperature_step: "0.5"
   pid_kp: "0.21"
-  pid_ki: "0.0007"
+  pid_ki: "0.00045"
   pid_kd: "0.0"
   pid_deadband_threshold_low: "-0.15"
   pid_deadband_threshold_high: "0.3"

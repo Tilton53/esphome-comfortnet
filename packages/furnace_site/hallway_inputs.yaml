@@ -18,6 +18,14 @@ sensor:
               - lambda: |-
                   ESP_LOGI("hvac_sensor", "HA hallway temperature received: %.1f F", x);
                   ++id(thermal_temperature_deliveries);
+                  // Pair the delivered genuine hallway against the latest fresh
+                  // return so a valid hallway arrival can seed the fallback offset
+                  // even when the return probe has not delivered since.
+                  if (id(trial_return_valid) && std::isfinite(id(dallas_return_temp).state) &&
+                      millis() - id(trial_return_at) < hallway_fallback::RETURN_MAX_AGE_MS) {
+                    const float return_f = id(dallas_return_temp).state * (9.0f / 5.0f) + 32.0f;
+                    id(hallway_fallback_state).capture_pair(x, return_f, id(max_hallway_return_delta_f).state);
+                  }
               - sensor.template.publish:
                   id: buffered_hallway_temperature_f
                   state: !lambda 'return x;'

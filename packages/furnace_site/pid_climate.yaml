@@ -5,6 +5,16 @@ globals:
   - id: pid_cool_demand
     type: float
     initial_value: '0.0'
+  # Owns the single source selection that produced the last published
+  # thermostat temperature; the publisher template is the only writer.
+  - id: hallway_source
+    type: hallway_fallback::Source
+    initial_value: 'hallway_fallback::Source::UNKNOWN'
+  # True while the published source is the estimated fallback; drives the
+  # widened PID deadband and blocks autotune starts.
+  - id: hallway_fallback_active
+    type: bool
+    initial_value: 'false'
 
 output:
   # PID outputs are cached here; the interval below refreshes ComfortNet's

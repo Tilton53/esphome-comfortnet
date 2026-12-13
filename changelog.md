@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-No pending changes.
+- Make the thermostat temperature publisher own a single explicit hallway
+  source state (genuine, fallback, or unavailable). The publisher selects the
+  source, applies the widened PID deadband before publishing, and resets the
+  PID integral and cached demand on every source transition. The climate
+  on_control hook is restored to its original mode/target autotune-cancel
+  behavior with no fallback code. The supervisor independently rechecks return
+  freshness and accepts the fallback only while it matches the published
+  source; the estimated hallway feeds only the central PID demand branch and
+  never room calls, damper closures, Dry mode, manual overrides, or
+  diagnostics. Pair capture requires a valid delivered hallway sample and also
+  pairs on a valid hallway arrival against a fresh return. A focused host test
+  covers outage/recovery sequencing, the scoped PID gate, and source-level
+  wiring assertions.
 
 ## Commit history
 

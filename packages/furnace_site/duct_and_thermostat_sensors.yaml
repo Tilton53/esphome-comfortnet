@@ -11,6 +11,17 @@ sensor:
             id(trial_return_valid) = std::isfinite(x);
             id(trial_return_at) = millis();
             ESP_LOGI("hvac_sensor", "Dallas return temperature received: %.2f C", x);
+        # Capture a conservative offset only from a genuine valid hallway pair:
+        # the last delivered hallway sample must be finite and within the
+        # mismatch gate against this fresh return. Invalid deliveries refresh
+        # the freshness timestamp but never the paired offset, and estimates are
+        # never written back to hallway inputs or diagnostics.
+        - lambda: |-
+            if (id(trial_hallway_valid) && std::isfinite(id(hallway_temperature_f).state)) {
+              const float hallway_f = id(hallway_temperature_f).state;
+              const float return_f = x * (9.0f / 5.0f) + 32.0f;  // Convert Dallas C to F.
+              id(hallway_fallback_state).capture_pair(hallway_f, return_f, id(max_hallway_return_delta_f).state);
+            }
         - script.execute: check_thermal_observation_inputs
 
   - platform: dallas_temp
@@ -36,15 +47,71 @@ sensor:
     unit_of_measurement: "°C"
     accuracy_decimals: 1
     update_interval: 30s
+    # Owns the single thermostat input source selection. Every consumer of the
+    # PID input (climate, deadband widening, autotune gate) reads the published
+    # source state, never a private estimate. The genuine buffered hallway wins
+    # whenever it is fresh and within the mismatch gate; only after expiry may
+    # a fresh Dallas return plus the last genuine paired offset supply the PID
+    # input. A source change clears the cached PID demand and resets the
+    # integral before this temperature reaches the climate, so no demand
+    # computed against the prior source crosses into the new one.
     lambda: |-
+      using hallway_fallback::Source;
       const float hallway_f = id(buffered_hallway_temperature_f).state;
       const float return_c = id(dallas_return_temp).state;
-      if (isnan(hallway_f) || isnan(return_c)) {
-        return NAN;
-      }
       const float return_f = return_c * (9.0f / 5.0f) + 32.0f;
-      if (fabsf(hallway_f - return_f) > id(max_hallway_return_delta_f).state) return NAN;
-      return (id(buffered_hallway_temperature_f).state - 32.0f) * (5.0f / 9.0f);
+      Source source = Source::UNAVAILABLE;
+      float selected_f = NAN;
+      if (std::isfinite(hallway_f) && std::isfinite(return_f) &&
+          fabsf(hallway_f - return_f) <= id(max_hallway_return_delta_f).state) {
+        source = Source::GENUINE;
+        selected_f = hallway_f;
+      } else if (!std::isfinite(hallway_f)) {
+        float estimated_f = NAN;
+        if (id(hallway_fallback_state).estimated_hallway_f(
+                return_f, millis() - id(trial_return_at), &estimated_f)) {
+          source = Source::FALLBACK;
+          selected_f = estimated_f;
+        }
+      }
+      if (source != id(hallway_source)) {
+        ESP_LOGW("hallway_fallback", "Thermostat source %d -> %d; reset PID integral and cleared cached demand",
+                 static_cast<int>(id(hallway_source)), static_cast<int>(source));
+        id(hallway_source) = source;
+        id(hallway_fallback_active) = (source == Source::FALLBACK);
+        id(furnace_climate).reset_integral_term();
+        id(pid_heat_demand) = 0.0f;
+        id(pid_cool_demand) = 0.0f;
+        const hallway_fallback::Config cfg{
+            ${pid_deadband_threshold_low}, ${pid_deadband_threshold_high},
+            ${pid_fallback_deadband_widening_c}};
+        if (cfg.valid()) {
+          id(furnace_climate).set_deadband_thresholds(cfg.effective_low(source == Source::FALLBACK),
+                                                      cfg.effective_high(source == Source::FALLBACK));
+        } else {
+          ESP_LOGE("pid_deadband", "Invalid configured deadband widening; retaining nominal thresholds");
+        }
+      }
+      // Re-assert the actual PID deadband before this temperature reaches the
+      // climate, so an estimate can never be published under nominal thresholds
+      // (e.g. after a reboot restores the configured values).
+      {
+        const hallway_fallback::Config cfg{
+            ${pid_deadband_threshold_low}, ${pid_deadband_threshold_high},
+            ${pid_fallback_deadband_widening_c}};
+        if (cfg.valid()) {
+          const float desired_low = cfg.effective_low(source == Source::FALLBACK);
+          const float desired_high = cfg.effective_high(source == Source::FALLBACK);
+          if (id(furnace_climate).get_threshold_low() != desired_low ||
+              id(furnace_climate).get_threshold_high() != desired_high) {
+            id(furnace_climate).set_deadband_thresholds(desired_low, desired_high);
+            ESP_LOGI("pid_deadband", "Deadband set for source %d: [%.3f, %.3f] C",
+                     static_cast<int>(source), desired_low, desired_high);
+          }
+        }
+      }
+      if (source == Source::UNAVAILABLE) return NAN;
+      return (selected_f - 32.0f) * (5.0f / 9.0f);
     on_value:
       then:
         - delay: 10ms

@@ -3,7 +3,7 @@
 substitutions:
   # Match the site PID trial when building from the working tree.
   pid_kp: "0.21"
-  pid_ki: "0.0007"
+  pid_ki: "0.00045"
   pid_deadband_threshold_low: "-0.15"
   pid_deadband_threshold_high: "0.3"
 

@@ -71,6 +71,33 @@ script:
           auto &trial = manual_autotune::session();
           auto &window = manual_autotune::start_window();
           const uint32_t now = millis();
+          // The publisher owns the published source; independently recheck its
+          // validity and freshness on every pass, because periodic template
+          // publication can lag the sensors. A genuine hallway recovery or a
+          // stale/invalid return invalidates the fallback even before the next
+          // publication; the fallback remains accepted only while its estimate
+          // still matches the published source. A transition never carries a
+          // stale demand across: reset the integral and clear cached demand so
+          // the climate recomputes from the current input.
+          float fallback_estimate_f = NAN;  // Must be non-const for mutable output pointer.
+          const bool return_fresh = id(trial_return_valid) && std::isfinite(id(dallas_return_temp).state) &&
+              now - id(trial_return_at) < hallway_fallback::RETURN_MAX_AGE_MS;
+          const bool estimated_fallback = return_fresh && id(hallway_fallback_state).estimated_hallway_f(
+              id(dallas_return_temp).state * (9.0f / 5.0f) + 32.0f, now - id(trial_return_at), &fallback_estimate_f);
+          const bool genuine_hallway_buffered = std::isfinite(id(buffered_hallway_temperature_f).state);
+          const bool fallback_accepted = estimated_fallback &&
+              id(hallway_source) == hallway_fallback::Source::FALLBACK &&
+              !genuine_hallway_buffered;
+          if (fallback_accepted != id(hallway_fallback_active)) {
+            id(hallway_fallback_active) = fallback_accepted;
+            id(furnace_climate).reset_integral_term();
+            id(pid_heat_demand) = 0.0f;
+            id(pid_cool_demand) = 0.0f;
+            ESP_LOGW("hallway_fallback", "Estimated hallway fallback %s (return_fresh=%d estimate_finite=%d); "
+                     "reset PID integral and cleared cached demand",
+                     fallback_accepted ? "active" : "inactive", return_fresh,
+                     std::isfinite(fallback_estimate_f));
+          }
           static thermal_cycle_guard::Guard cycle(now);
           cycle.tick(now);
           const float off_minutes = id(hvac_min_off_minutes).state;
@@ -105,6 +132,9 @@ script:
             id(pid_autotune_start_status).publish_state(message);
           };
           if (next == StartWindow::Next::EXPIRED) publish_start("timed out; last blocker", false);
+          if (id(hallway_fallback_active) && window.pending()) {
+            id(cancel_pending_pid_autotune).execute("estimated hallway fallback active");
+          }
           if (next == StartWindow::Next::ATTEMPT || trial.owns_demands()) {
             auto *cn = id(comfortnet_id);
             const auto &status = cn->primary_furnace_status();
@@ -128,7 +158,7 @@ script:
                 now, status.sequence, id(thermal_temperature_deliveries),
                 id(furnace_override_mode) == "PID" && mode == climate::CLIMATE_MODE_HEAT &&
                     std::isfinite(target) && target >= ${pid_visual_min_temperature} && target <= ${pid_visual_max_temperature},
-                details.process_ready(id(home_assistant_api_connected)),
+                details.process_ready(id(home_assistant_api_connected)) && !id(hallway_fallback_active),
                 details.supply == supply_heat_guard::Status::OK,
                 cn->primary_active() && status.valid && details.board_age < manual_autotune::BOARD_MAX_AGE_MS,
                 status.fault, status.competing,
@@ -182,14 +212,20 @@ script:
           if (!full_pass) return;
           // The HA room sensor reports °F while the Dallas return probe reports
           // native ESPHome °C. Compare in °F using the adjustable mismatch limit.
+          // sensors_agree is the genuine hallway/return agreement and gates room
+          // requests, damper closures, Dry mode, manual overrides, and diagnostics.
+          // The fallback estimate never participates here; a narrow branch below
+          // uses it only for the central PID demand while the published source is
+          // the estimated fallback and that estimate still agrees with the return.
           const float hallway_f = id(buffered_hallway_temperature_f).state;
-           const float return_c = id(dallas_return_temp).state;
-           const bool sensors_available = !isnan(hallway_f) && !isnan(return_c);
-           const float return_f = sensors_available ? return_c * (9.0f / 5.0f) + 32.0f : NAN;
-           const float difference_f = fabsf(hallway_f - return_f);
-           const float max_delta_f = id(max_hallway_return_delta_f).state;
-           const bool sensors_agree = sensors_available && difference_f <= max_delta_f;
-           const bool sensor_mismatch = sensors_available && difference_f > max_delta_f;
+          const float return_c = id(dallas_return_temp).state;
+          const bool return_available = std::isfinite(return_c);
+          const float return_f = return_available ? return_c * (9.0f / 5.0f) + 32.0f : NAN;
+          const bool genuine_sensors_available = std::isfinite(hallway_f) && return_available;
+          const float difference_f = genuine_sensors_available ? fabsf(hallway_f - return_f) : NAN;
+          const float max_delta_f = id(max_hallway_return_delta_f).state;
+          const bool sensors_agree = genuine_sensors_available && difference_f <= max_delta_f;
+          const bool sensor_mismatch = genuine_sensors_available && difference_f > max_delta_f;
            // PID target is stored in °C; convert once for all zone comparisons.
            const float target_f = id(furnace_climate).target_temperature * (9.0f / 5.0f) + 32.0f;
            const float room_deadband = id(room_demand_deadband_f).state;
@@ -215,11 +251,28 @@ script:
           const bool explicit_fan_only = override_mode == "Fan Only";
           const bool dry_mode = override_mode == "Dry";
           const bool automatic_mode = override_mode == "Auto Heat/Cool";
+          // Narrow branch: central PID demand only. Requires the published source
+          // to be FALLBACK, a fresh return whose estimate matches the published
+          // fallback, no finite genuine buffered hallway, exact PID override mode,
+          // and basic HEAT/COOL operation. Room calls, damper closures, Dry, and
+          // diagnostics keep using genuine sensors_agree, so an estimated hallway
+          // never recovers heat/wet logic.
+          const bool pid_fallback_demand = fallback_accepted && override_mode == "PID" &&
+              return_fresh && std::isfinite(fallback_estimate_f) && return_available &&
+              fabsf(fallback_estimate_f - return_f) <= max_delta_f &&
+              (heating || cooling);
+          const bool effective_sensors_agree = sensors_agree || pid_fallback_demand;
+          const bool central_only_zone_call = zone_call && !pid_fallback_demand;
+          // All downstream hallway arithmetic (guards, requested%, shutoffs) uses
+          // the selected source: genuine hallway when available, else the fresh
+          // fallback estimate. NaN (no source) suppresses every demand path.
+          const float effective_hallway_f = std::isfinite(hallway_f) ? hallway_f :
+              (pid_fallback_demand ? fallback_estimate_f : hallway_f);
           // In normal PID mode, follow the climate's explicit HEAT/COOL/OFF
           // mode. Auto Heat/Cool is a companion override around the single PID
           // target: select one direction outside the deadband, never both.
-          if (automatic_mode && sensors_available) {
-            const float center_error_f = hallway_f - target_f;
+          if (automatic_mode && effective_sensors_agree) {
+            const float center_error_f = effective_hallway_f - target_f;
             if (center_error_f < -room_deadband) heating = true;
             else if (center_error_f > room_deadband) cooling = true;
           }
@@ -281,6 +334,8 @@ script:
           int winning_zone = 0;  // No eligible room; otherwise 1-based.
           const char *room_status = "not_evaluated_mode";
           if (heating || cooling) {
+            // Room evaluation status reflects genuine hallway agreement only;
+            // the fallback branch never evaluates room requests.
             room_status = sensors_agree ? "evaluated" :
                 (zone_call ? "blocked_sensors" : "not_evaluated_sensors");
           }
@@ -292,20 +347,22 @@ script:
                 (humidity - id(dry_target_humidity).state - 2.0f) * 10.0f));
           }
 
-          if (sensors_agree && heating) {
+          if (effective_sensors_agree && heating) {
             const bool hallway_too_warm =
-                hallway_f > target_f + id(max_hallway_zone_offset_f).state;
+                effective_hallway_f > target_f + id(max_hallway_zone_offset_f).state;
             if (hallway_too_warm) {
               shadow_hallway_guard_blocked = true;
-              room_status = zone_call ? "blocked_hallway" : "not_evaluated_hallway";
-              if (zone_call) {
+              room_status = central_only_zone_call ? "blocked_hallway" : "not_evaluated_hallway";
+              if (central_only_zone_call) {
                 room_call_blocked_by_hallway = true;
               }
             } else {
               heat_percent = automatic_mode
-                  ? static_cast<int>(fminf(100.0f, (target_f - hallway_f) * 20.0f))
+                  ? static_cast<int>(fminf(100.0f, (target_f - effective_hallway_f) * 20.0f))
                   : thermal_cycle_guard::pid_percent(id(pid_heat_demand), id(pid_min_heat_percent).state);
-              if (zone_call) {
+              // Room requests never apply on the fallback branch; only the central
+              // PID demand may be commanded while the estimate is selected.
+              if (central_only_zone_call) {
                 for (int i = 0; i < 4; i++) {
                   if (!isnan(zone_temps[i]) && zone_temps[i] < target_f - room_deadband) {
                     const int zone_request = static_cast<int>(fminf(100.0f,
@@ -319,22 +376,22 @@ script:
                 }
               }
             }
-          } else if (sensors_agree && cooling) {
+          } else if (effective_sensors_agree && cooling) {
             const bool hallway_too_cold =
-                hallway_f < target_f - id(max_hallway_zone_offset_f).state;
+                effective_hallway_f < target_f - id(max_hallway_zone_offset_f).state;
             if (hallway_too_cold) {
               shadow_hallway_guard_blocked = true;
-              room_status = zone_call ? "blocked_hallway" : "not_evaluated_hallway";
+              room_status = central_only_zone_call ? "blocked_hallway" : "not_evaluated_hallway";
               // Do not cool a hot room while the master hallway is already
               // excessively cold; circulate air only for that zone request.
-              if (zone_call) {
+              if (central_only_zone_call) {
                 room_call_blocked_by_hallway = true;
               }
             } else {
               cool_percent = automatic_mode
-                  ? static_cast<int>(fminf(100.0f, (hallway_f - target_f) * 20.0f))
+                  ? static_cast<int>(fminf(100.0f, (effective_hallway_f - target_f) * 20.0f))
                   : thermal_cycle_guard::pid_percent(id(pid_cool_demand), id(pid_min_cool_percent).state);
-              if (zone_call) {
+              if (central_only_zone_call) {
                 for (int i = 0; i < 4; i++) {
                   if (!isnan(zone_temps[i]) && zone_temps[i] > target_f + room_deadband) {
                     const int zone_request = static_cast<int>(fminf(100.0f,
@@ -351,25 +408,31 @@ script:
           }
 
           // --- HEAT SHUTOFF & MINIMUM FLOOR ---
-          if (!zone_call && hallway_f >= target_f + 0.3f) {
+          // Use the selected source so the guards stay consistent with the
+          // demand computed above; an unavailable source (NaN) never clamps.
+          // A fallback-only branch ignores unrelated room calls because its
+          // central PID demand is not room-modulated.
+          if (!central_only_zone_call && std::isfinite(effective_hallway_f) && effective_hallway_f >= target_f + 0.3f) {
             if (heat_percent > 0) {
               ESP_LOGW("safety_limit", "Clamping heat demand from %d%% to 0%% for exceeding target.", heat_percent);
               heat_percent = 0;
             }
           }
-          if (heat_percent > 0 && heat_percent < 15 && hallway_f >= target_f - 0.2f) {
+          if (heat_percent > 0 && heat_percent < 15 &&
+              std::isfinite(effective_hallway_f) && effective_hallway_f >= target_f - 0.2f) {
             ESP_LOGW("safety_limit", "Clamping heat demand from %d%% to 0%% for near target.", heat_percent);
             heat_percent = 0;
           }
 
           // --- COOL SHUTOFF & MINIMUM FLOOR ---
-          if (!zone_call && hallway_f <= target_f - 0.3f) {
+          if (!central_only_zone_call && std::isfinite(effective_hallway_f) && effective_hallway_f <= target_f - 0.3f) {
             if (cool_percent > 0) {
               ESP_LOGW("safety_limit", "Clamping cool demand from %d%% to 0%% for exceeding target.", cool_percent);
               cool_percent = 0;
             }
           }
-          if (cool_percent > 0 && cool_percent < 15 && hallway_f <= target_f + 0.2f) {
+          if (cool_percent > 0 && cool_percent < 15 &&
+              std::isfinite(effective_hallway_f) && effective_hallway_f <= target_f + 0.2f) {
             ESP_LOGW("safety_limit", "Clamping cool demand from %d%% to 0%% for near target.", cool_percent);
             cool_percent = 0;
           }
@@ -395,7 +458,7 @@ script:
           // also runs the blower but leaves both thermal demands at zero.
            // Hourly circulation is lowest priority and never changes the selected mode.
            const bool independent_fan = mismatch_circulation || explicit_fan_only || dehumidification_percent > 0 ||
-               ((heating || cooling) && zone_call && (!sensors_agree || room_call_blocked_by_hallway));
+               ((heating || cooling) && central_only_zone_call && (!sensors_agree || room_call_blocked_by_hallway));
            auto &fan_runtime = hourly_fan_runtime::runtime();
            const bool hourly_circulation = fan_runtime.needs_fan(
                now, id(minimum_fan_runtime_per_hour).state,

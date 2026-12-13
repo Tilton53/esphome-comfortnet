@@ -36,6 +36,8 @@ globals:
   - id: home_assistant_api_connected
     type: bool
     initial_value: 'false'
+  - id: hallway_fallback_state
+    type: hallway_fallback::State
 
 text_sensor:
   - platform: template
